@@ -23,7 +23,7 @@ from pathlib import Path
 import numpy as np
 
 from .inference import EMBEDDING_SPACE_VERSION
-from .store import UserStore
+from .store import AudioAnalysisRecord, UserStore, WindowGroup
 
 # --- AC3: fingerprint match rule --------------------------------------- #
 
@@ -206,6 +206,9 @@ def _thresholds_payload() -> dict:
     }
 
 
+_GROUP_KEYS = ("capture_source", "gain_mode", "window_start_s", "window_len_s")
+
+
 def _render_markdown(report: dict) -> str:
     lines = [
         "# Near-duplicate scan report",
@@ -213,6 +216,19 @@ def _render_markdown(report: dict) -> str:
         f"Root: `{report['root']}`  ",
         f"Generated: {report['generated_at']}",
         "",
+    ]
+    groups = report.get("window_groups", [])
+    if len(groups) > 1:
+        lines.append(
+            "Records were compared only within their window group (#313); no pair crosses groups:"
+        )
+        lines.append("")
+        lines.extend(
+            f"- {WindowGroup(**{k: g[k] for k in _GROUP_KEYS}).label()}: {g['records']} records"
+            for g in groups
+        )
+        lines.append("")
+    lines += [
         "| keys | distance | tier | verdict | reason |",
         "| --- | --- | --- | --- | --- |",
     ]
@@ -240,9 +256,51 @@ def scan(
     Only records in the current :data:`EMBEDDING_SPACE_VERSION` are compared:
     a cosine distance across two embedding spaces measures the front-end
     change, not the recording (#198). The others are counted in the report's
-    ``skipped_stale_version``, never paired."""
+    ``skipped_stale_version``, never paired.
+
+    #313: records are compared only within one window group (same capture
+    source, gain mode and window). Across windows the distance measures the
+    window, not the recording. The report lists every group with its record
+    count in ``window_groups``, so a scan that split the records says so."""
     all_records = store.list_audio_analyses()
     records = [r for r in all_records if r.model_version == EMBEDDING_SPACE_VERSION]
+    groups: dict[WindowGroup, list[AudioAnalysisRecord]] = {}
+    for record in records:
+        groups.setdefault(record.window_group, []).append(record)
+
+    pairs_report: list[dict] = []
+    ordered = sorted(groups, key=WindowGroup.sort_key)
+    for group in ordered:
+        pairs_report.extend(_scan_group(store, groups[group]))
+
+    pairs_report.sort(key=lambda p: p["keys"])
+
+    generated_at = now()
+    report = {
+        "root": str(store.root),
+        "generated_at": generated_at.isoformat(),
+        "thresholds": _thresholds_payload(),
+        "skipped_stale_version": len(all_records) - len(records),
+        "window_groups": [
+            {**group.as_fields(), "records": len(groups[group])} for group in ordered
+        ],
+        "pairs": pairs_report,
+    }
+
+    near_dup_dir = store.root / "near_dup"
+    near_dup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
+    json_path = near_dup_dir / f"report-{stamp}.json"
+    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+    md_path = json_path.with_suffix(".md")
+    md_path.write_text(_render_markdown(report), encoding="utf-8")
+
+    return json_path
+
+
+def _scan_group(store: UserStore, records: list[AudioAnalysisRecord]) -> list[dict]:
+    """Candidate pairs among ``records``, which share one window group."""
     keys = [r.track_id for r in records]
     embeddings = np.array([r.embedding for r in records], dtype=float)
 
@@ -281,28 +339,7 @@ def scan(
                     **evaluation,
                 }
             )
-
-    pairs_report.sort(key=lambda p: p["keys"])
-
-    generated_at = now()
-    report = {
-        "root": str(store.root),
-        "generated_at": generated_at.isoformat(),
-        "thresholds": _thresholds_payload(),
-        "skipped_stale_version": len(all_records) - len(records),
-        "pairs": pairs_report,
-    }
-
-    near_dup_dir = store.root / "near_dup"
-    near_dup_dir.mkdir(parents=True, exist_ok=True)
-    stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
-    json_path = near_dup_dir / f"report-{stamp}.json"
-    json_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-
-    md_path = json_path.with_suffix(".md")
-    md_path.write_text(_render_markdown(report), encoding="utf-8")
-
-    return json_path
+    return pairs_report
 
 
 # --- AC4: near-dup apply ------------------------------------------------- #

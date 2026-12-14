@@ -97,7 +97,7 @@ from .replay_control import (
 )
 from .replay_guards import notify_safely
 from .shared_store import canonical_track_id
-from .store import UserStore
+from .store import CaptureWindow, UserStore
 from .window_probe import (
     DEFAULT_SHORT_WINDOW_S,
     append_window_pair,
@@ -537,6 +537,9 @@ def run_replay_capture(
             model_version=EMBEDDING_SPACE_VERSION,
             input_rms=inference.input_rms,
             capture_route=capture_route,
+            # #313: the window the run asked for, from playback start; a track
+            # shorter than it was captured whole but keeps the requested length.
+            window=CaptureWindow("replay", window_start_s=0.0, window_len_s=max_window_s),
         )
         # #270: near-dup evidence beside the analysis record (pool when set),
         # keyed by the queue's track_id. Best-effort: a failure is journaled
