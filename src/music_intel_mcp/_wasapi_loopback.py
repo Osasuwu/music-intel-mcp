@@ -38,6 +38,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._proc import no_window_flags
+
 _HEADER_SIZE = 16
 _HEADER_FORMAT = "<IIII"
 
@@ -119,6 +121,7 @@ def activate_process_loopback(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         bufsize=0,
+        creationflags=no_window_flags(),
     )
 
     header = _read_exact(proc.stdout, _HEADER_SIZE, timeout_s=30.0, proc=proc)

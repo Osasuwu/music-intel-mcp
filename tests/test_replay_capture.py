@@ -26,6 +26,7 @@ from music_intel_mcp.replay_capture import (
 )
 from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import UserStore
+from music_intel_mcp.window_probe import window_probe_path
 
 
 def _tone_frame(n: int, *, sample_rate: int = 16000, channels: int = 1, amplitude: float = 0.1):
@@ -206,6 +207,57 @@ def test_run_replay_capture_window_length_is_capped_by_max_window_s(tmp_path) ->
     # only the two 0.05s frames needed to reach the 0.1s cap were consumed
     assert capture._frames == []
     assert driver.pause_calls == 1
+
+
+class _EndlessCapture:
+    """A live-like source: every read returns ``frame_samples`` of tone, as
+    WASAPI does, whose size need not divide the window. Raises after
+    ``max_reads`` so a capture loop that never ends fails instead of hanging."""
+
+    def __init__(self, frame_samples: int, *, max_reads: int = 50) -> None:
+        self.frame_samples = frame_samples
+        self.max_reads = max_reads
+        self.reads = 0
+
+    def start(self) -> None: ...
+
+    def read(self, duration_s: float) -> AudioFrame:
+        self.reads += 1
+        if self.reads > self.max_reads:
+            raise RuntimeError("capture loop never ended")
+        return _tone_frame(self.frame_samples)
+
+    def stop(self) -> None: ...
+
+
+def test_the_window_ends_when_frames_do_not_divide_it(tmp_path) -> None:
+    """A live run hung on its first track (2026-12-04): the ring buffer drops
+    a whole oldest frame once the window is exceeded, so its duration never
+    reached a window that the frame size does not divide. 700-sample frames
+    against a 1600-sample window: the third read covers it."""
+    capture = _EndlessCapture(700)
+    driver = _ScriptedDriver()
+    store = UserStore(root=tmp_path)
+
+    outcome = run_replay_capture(
+        capture_route="per_app_output",
+        track=_track(),
+        duration_s=0.1,
+        capture=capture,
+        driver=driver,
+        store=store,
+        embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
+        classifier=InMemoryClassifier(result=ClassifierResult(tags={"genre---electronic": 0.9})),
+        max_window_s=0.1,
+    )
+
+    assert outcome.outcome == "ok", outcome.reason
+    assert capture.reads == 3
+    assert driver.pause_calls == 1
+    # The read that crossed the window overshoots (2100 samples); the
+    # analysed buffer is the window itself.
+    probe = json.loads(window_probe_path(store).read_text(encoding="utf-8").splitlines()[0])
+    assert probe["long_window_s"] == 0.1
 
 
 def test_run_replay_capture_silent_produces_no_analysis_and_journals_reason(tmp_path) -> None:

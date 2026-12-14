@@ -33,6 +33,7 @@ from .models import (
     QualityLogEntry,
     RootProfile,
     TrackRef,
+    ValidationParams,
 )
 from .scene import TagSource, derive_scene_roots, enrich_tags
 from .shared_store import SharedStore, TrackMetadataRecord, canonical_track_id
@@ -294,6 +295,7 @@ def _timbre_stage(
     outcome: ValidationOutcome,
     *,
     exclude_agent_originated: bool,
+    validation_params: ValidationParams,
 ) -> None:
     """Timbre roots (#264) from (root ∪ pool) ∩ this participant's history.
 
@@ -323,7 +325,9 @@ def _timbre_stage(
             )
         )
         return
-    roots, derivation = derive_timbre_roots_with_stats(selection.records)
+    roots, derivation = derive_timbre_roots_with_stats(
+        selection.records, validation_params=validation_params
+    )
     if not roots:
         outcome.quality_log.append(
             QualityLogEntry(
@@ -462,6 +466,7 @@ def analyze(
             generated_from,
             outcome,
             exclude_agent_originated=exclude_agent_originated,
+            validation_params=params.validation,
         )
 
     return RootProfile(

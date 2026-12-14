@@ -576,3 +576,72 @@ def test_a_drained_queue_journals_queue_empty_and_resume_ignores_the_line(tmp_pa
     assert line["reason"] == "queue_empty"
     assert "__run__" not in journal_handled_track_ids(replay_journal_path(store))
     assert summarize_replay_journal(replay_journal_path(store))["run_stopped"] == 1
+
+
+# --- #280: run-stop notification and the guards as the control source ----- #
+
+
+class _Notifier:
+    def __init__(self, *, error: bool = False) -> None:
+        self.shown: list[tuple[str, str]] = []
+        self.error = error
+
+    def notify(self, title: str, message: str) -> None:
+        self.shown.append((title, message))
+        if self.error:
+            raise OSError("toast failed")
+
+
+def test_a_run_stop_shows_one_notification_naming_the_reason(tmp_path):
+    store = UserStore(tmp_path)
+    notifier = _Notifier()
+    queue = [_t("quiet", i) for i in range(SILENT_STREAK_LIMIT)]
+    _run(store, queue, capture=(c := _Capture()), driver=_Driver(c), notifier=notifier)
+    assert _stop_line(store)["reason"] == "silent_streak"
+    assert len(notifier.shown) == 1
+    assert "silent_streak" in notifier.shown[0][1]
+
+
+def test_a_failing_notifier_does_not_lose_the_stop_line(tmp_path):
+    store = UserStore(tmp_path)
+    _run(
+        store,
+        [_t("loud")],
+        capture=(c := _Capture()),
+        driver=_Driver(c),
+        notifier=(notifier := _Notifier(error=True)),
+    )
+    assert len(notifier.shown) == 1
+    assert _stop_line(store)["reason"] == "queue_empty"
+
+
+def test_a_failed_audibility_check_mid_capture_yields_and_requeues(tmp_path):
+    from music_intel_mcp.replay_guards import (
+        AudibilityCheck,
+        AudioSessionView,
+        EndpointView,
+        ReplayGuards,
+        replay_guard_journal_path,
+    )
+
+    store = UserStore(tmp_path)
+    audible = EndpointView(muted=False, sessions=(AudioSessionView("chrome", True, False),))
+    silent = EndpointView(muted=False, sessions=())
+    muted = EndpointView(muted=True, sessions=())
+    # start passes, first read audible; the participant then mutes the
+    # endpoint (a session gone quiet alone does not clear the failure)
+    views = [silent, audible] + [muted] * 200
+
+    class _NoYield:
+        def should_pause(self) -> bool:
+            return False
+
+    guards = ReplayGuards(
+        AudibilityCheck(lambda: views.pop(0), browser_stem="chrome"),
+        _NoYield(),
+        journal_path=replay_guard_journal_path(store),
+    )
+    driver = _Driver(c := _Capture())
+    outcomes = _run(store, [_t("loud")], capture=c, driver=driver, source=guards)
+    assert [o.outcome for o in outcomes] == ["yielded", "ok"]
+    assert driver.pauses >= 1

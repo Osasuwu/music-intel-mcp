@@ -117,15 +117,39 @@ music-intel window-probe-report --data-dir <owner root>
 
 The report prints the per-track cosine-distance distribution (AC1), the adjusted Rand index between timbre derivations from each leg plus each leg's root/cluster and noise counts (AC2), and — below 100 tracks — a loud `under-powered sample` warning, because a thin sample must never read as a passed gate. Pairs are journaled to `<data_root>/window_probe.jsonl`; like every other per-user artifact they stay inside the gitignored data root and are never committed.
 
-Run it on the owner's **permanent** root, never on the synthetic type B root that the node procedure purges — the journal lives in the data root and would go with it. Judge the result on the adjusted Rand index (grill 2026-11-03; the bands are a prior from secondary sources, revisit them on the first real result):
+Run it on the owner's **permanent** root, never on the synthetic type B root that the node procedure purges. The journal lives in the data root and would be purged with it.
 
-| ARI between the legs | Decision |
-|---|---|
-| ≥ 0.8 | keep 120 s |
-| 0.65 – 0.8 | per-track multi-window mean |
-| < 0.65 | switch to 30 s |
+**This report no longer decides the window** (grill 2026-12-05). The 2026-11-03 ARI bands are withdrawn. On 148 tracks the ARI came out at 0.006: HDBSCAN put 94 % of the 30 s leg and 39 % of the 120 s leg into noise, so the two partitions had nothing to agree on. The same pairs gave 95 % rank-1 agreement and 0.83 distance-matrix correlation. The report stays useful as a cheap drift check, but the gate is decided by the section probe below.
 
-The cosine-distance distribution is shown for context, not gated on. With `min_cluster_size=3` a small sample is mostly noise points, so an ARI from an under-powered sample is not a pass. Record the result in memory (`~/.claude/projects/<project>/memory/decisions.md`) **before the first participant replays** — don't silently ship the 120 s setting on an unmeasured assumption.
+### Section probe: the window decision
+
+The section probe (#312, not built yet) runs in two stages:
+
+- **Offline.** It decodes about 2,000 random tracks from the owner's ≥3-play population. The audio is found on YouTube by artist and title and checked against Spotify's duration.
+- **Live.** It captures 100 of those tracks plus about 20 owner-picked controls as **full** tracks on the replay route.
+
+It keeps only patch embeddings, never audio, in `<data_root>/section_probe/`, and computes every window variant and gain mode from them. Design, variants and the decision rule: `docs/domain/multi-user-pilot.md` § *Window gate — decided by the section probe*.
+
+What the operator does:
+
+1. **Pick the controls before the run.** Choose about 20 tracks whose character changes along the track: a genre turn, a fusion section, a long build.
+   - Write them as Spotify track ids or links, one per line, and pass the file with `--controls`.
+   - The probe queues them itself and reports them apart from the random sample.
+   - They test the heterogeneity index. If it flags fewer than half of them, the report says "no conclusion" on track heterogeneity rather than "none found".
+2. **Run the offline stage** on the owner's permanent root, about one night of decoding. The report prints the YouTube match rate and every rejected track with its reason.
+3. **Run the live stage** on the same root, about 7 replay hours over 1–2 nights. Nothing the probe writes goes to the pool.
+4. **Read the report and apply the rule as written.** It gives three results:
+   - **The window.** The cheapest variant that passes, or full-track capture when none does.
+   - **Transfer.** Whether that choice transfers to the live route.
+   - **Route equivalence.** Whether YouTube is equivalent to replay for filling the pool.
+
+   A departure from the rule needs its reason in the decision log. The thresholds that make a result binding:
+   - **The window.** With fewer than 1,000 valid offline tracks the result is preliminary. Below 300 there is no conclusion.
+   - **The live checks.** Transfer and route equivalence need at least 80 valid live pairs.
+5. **Record the decision in memory** (`~/.claude/projects/<project>/memory/decisions.md`) **before the first participant replays.** Don't ship the 120 s window on an unmeasured assumption.
+6. **Then run the commit step.** It writes the probed tracks' chosen variant to the pool, and it needs #313. It writes the live pairs always, and the offline tracks only if YouTube was route-equivalent.
+
+`section_probe/` is capture data: `purge` refuses a root that holds it unless `--purge-capture-data` is passed, like the other capture journals.
 
 ## Pre-pilot measurement gate: whole-track vs 30 s stream-decode window
 

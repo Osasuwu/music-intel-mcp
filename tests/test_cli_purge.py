@@ -133,6 +133,53 @@ def test_purge_always_refuses_when_the_pool_is_inside_the_root(tmp_path, capsys,
     assert "pool" in capsys.readouterr().out.lower()
 
 
+_ALL_OVERRIDES = ["--force", "--purge-capture-data", "--accept-low-coverage"]
+
+
+# #269 L8: "pool inside root" is decided on resolved absolute paths. One side
+# relative and the other absolute names the same nesting; compared as given,
+# neither path is a parent of the other and the refusal would be missed.
+@pytest.mark.parametrize(
+    ("data_dir", "pool_dir"),
+    [("ABS/participant", "participant/pool"), ("participant", "ABS/participant/pool")],
+    ids=["relative-pool-dir", "relative-data-dir"],
+)
+def test_purge_refuses_a_pool_inside_the_root_given_mixed_relative_paths(
+    tmp_path, capsys, monkeypatch, data_dir, pool_dir
+):
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "participant"
+    _write_profile(UserStore(root=root))
+    data_dir = data_dir.replace("ABS", str(tmp_path))
+    pool_dir = pool_dir.replace("ABS", str(tmp_path))
+
+    rc = main(["purge", "--data-dir", data_dir, "--pool-dir", pool_dir, *_ALL_OVERRIDES])
+
+    assert rc == 2
+    assert root.exists()
+    assert "pool" in capsys.readouterr().out.lower()
+
+
+# #269 L9: purge never falls back to MUSIC_INTEL_DATA_DIR or ./data, so the
+# pool-inside-root refusal has no unresolved default root to miss: without
+# --data-dir the command is refused before anything is deleted.
+@pytest.mark.parametrize("env_root", [None, "node/p1"], ids=["default-data", "env-data-dir"])
+def test_purge_without_data_dir_deletes_nothing(tmp_path, monkeypatch, env_root):
+    monkeypatch.chdir(tmp_path)
+    if env_root is None:
+        monkeypatch.delenv("MUSIC_INTEL_DATA_DIR", raising=False)
+    else:
+        monkeypatch.setenv("MUSIC_INTEL_DATA_DIR", env_root)
+    root = tmp_path / (env_root or "data")
+    _write_profile(UserStore(root=root))
+
+    with pytest.raises(SystemExit) as exc:
+        main(["purge", "--pool-dir", str(tmp_path / "pool"), *_ALL_OVERRIDES])
+
+    assert exc.value.code == 2
+    assert root.exists()
+
+
 # AC7: the artifacts the issue names -- analyses, fingerprints, the capture
 # journals and the window-probe journals. Written here as the oracle, not
 # read back from the production list.

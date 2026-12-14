@@ -23,6 +23,8 @@ from pathlib import Path
 
 import numpy as np
 
+from ._proc import no_window_flags
+
 _FPCALC_TIMEOUT_S = 30.0
 
 
@@ -65,6 +67,7 @@ def compute_fingerprint(
             text=True,
             timeout=_FPCALC_TIMEOUT_S,
             check=False,
+            creationflags=no_window_flags(),
         )
 
     if result.returncode != 0:
@@ -105,6 +108,7 @@ def compute_raw_fingerprint(
             text=True,
             timeout=_FPCALC_TIMEOUT_S,
             check=False,
+            creationflags=no_window_flags(),
         )
 
     if result.returncode != 0:

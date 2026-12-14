@@ -14,7 +14,15 @@ Identity is taken directly from the queue's ``TrackRef`` via
 ``canonical_track_id`` — this entry point never calls
 ``LiveIdentityResolver.resolve()`` or computes a chromaprint fingerprint for
 identity purposes (decision ``2e17aafa``, refined by the #166 AC1 comment
-thread: fpcalc-for-pool-storage is a separate, deferred concern, #140/#161).
+thread and #140 decision ``09cf6008``).
+
+Fingerprint sidecar (#270): every accepted capture runs ``fpcalc`` once more
+on its analysed PCM and writes the raw chromaprint array with
+``UserStore.write_fingerprint`` -- beside the analysis record (the pool when
+one is configured), where ``near-dup scan`` reads fingerprints. It is evidence
+for near-duplicate reconciliation only; the record key stays the queue's. A
+missing or failing ``fpcalc`` never discards the capture: the attempt stays
+``ok`` and its journal entry carries ``fingerprint_error``.
 
 Record contract (#276, grill 2026-11-03):
 
@@ -69,6 +77,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .automated_playback import TrackSkipped
 from .capture import LoopbackSource, RingBufferSink
+from .chromaprint_fpcalc import compute_raw_fingerprint
 from .inference import (
     EMBEDDING_SPACE_VERSION,
     AudioEmbeddingModel,
@@ -82,9 +91,11 @@ from .replay_control import (
     SILENT_STREAK_LIMIT,
     ControlSignal,
     KeepAwake,
+    Notifier,
     NullKeepAwake,
     RunControl,
 )
+from .replay_guards import notify_safely
 from .shared_store import canonical_track_id
 from .store import UserStore
 from .window_probe import (
@@ -103,7 +114,7 @@ logger = logging.getLogger(__name__)
 RMS_SILENCE_THRESHOLD = 0.01
 DEFAULT_REPLAY_WINDOW_S = 120.0
 SILENCE_POLL_INTERVAL_S = 0.5
-MAX_SILENCE_WAIT_S = 10.0
+MAX_SILENCE_WAIT_S = 20.0  # #275: 11.3 s start observed live; a cold tab start is slower still
 
 ReplayOutcome = Literal[
     "ok",
@@ -122,6 +133,10 @@ own per-process output on an unused endpoint, the muted default endpoint, or
 a virtual cable."""
 
 CAPTURE_ROUTES: tuple[str, ...] = get_args(CaptureRoute)
+
+RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
+"""``(pcm, sample_rate) -> (raw chromaprint array, duration_s)``, the shape of
+:func:`~music_intel_mcp.chromaprint_fpcalc.compute_raw_fingerprint`."""
 
 
 @runtime_checkable
@@ -147,6 +162,7 @@ class ReplayJournalEntry(BaseModel):
     ended_at: str
     reason: str | None = None
     capture_route: str | None = None  # #276: set on ``ok`` entries only
+    fingerprint_error: str | None = None  # #270: an ``ok`` capture whose fpcalc failed
 
 
 class ReplayLedgerEntry(BaseModel):
@@ -172,6 +188,12 @@ class ReplayCaptureOutcome:
     reason: str | None
     started_at: datetime
     ended_at: datetime
+
+
+def _window_samples(window_s: float, sample_rate: int) -> int:
+    """Samples in a ``window_s`` window, rounded so float error in
+    ``window_s * sample_rate`` (117.893 s x 48 kHz) neither drops nor adds one."""
+    return max(1, round(window_s * sample_rate))
 
 
 def _rms(samples: np.ndarray) -> float:
@@ -260,6 +282,7 @@ def _journal(
     ended_at: datetime,
     reason: str | None,
     capture_route: str | None = None,
+    fingerprint_error: str | None = None,
 ) -> None:
     if journal_path is None:
         return
@@ -272,6 +295,7 @@ def _journal(
             ended_at=ended_at.isoformat(),
             reason=reason,
             capture_route=capture_route,
+            fingerprint_error=fingerprint_error,
         ),
     )
 
@@ -323,6 +347,7 @@ def run_replay_capture(
     account: str | None = None,
     ledger_path: Path | None = None,
     probe_short_window_s: float = DEFAULT_SHORT_WINDOW_S,
+    raw_fingerprint_fn: RawFingerprintFn = compute_raw_fingerprint,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     capture_route: CaptureRoute,
 ) -> ReplayCaptureOutcome:
@@ -343,6 +368,12 @@ def run_replay_capture(
     ``on_capture_analyzed``): an ``Exception`` there is that track's ``error``.
     ``KeyboardInterrupt`` propagates after the same cleanup.
 
+    An accepted capture is fingerprinted with ``raw_fingerprint_fn`` right
+    after its analysis is written (#270); the sidecar goes through
+    ``store.write_fingerprint`` under the queue's key. Any ``Exception`` from
+    the fingerprint step leaves the outcome ``ok`` and is journaled as the
+    entry's ``fingerprint_error`` (``"<ExcType>: <msg>"``).
+
     Raises ``ValueError`` before arming the capture when ``capture_route`` is
     not a :data:`CaptureRoute` or when ``ledger_path`` is set without an
     ``account``."""
@@ -355,7 +386,13 @@ def run_replay_capture(
     window_len = min(duration_s, max_window_s)
     epoch0 = control.pause_epoch if control is not None else 0
 
-    def _finish(outcome: ReplayOutcome, *, reason: str | None, analysis_path: Path | None = None):
+    def _finish(
+        outcome: ReplayOutcome,
+        *,
+        reason: str | None,
+        analysis_path: Path | None = None,
+        fingerprint_error: str | None = None,
+    ):
         ended_at = now()
         _journal(
             journal_path,
@@ -365,6 +402,7 @@ def run_replay_capture(
             ended_at=ended_at,
             reason=reason,
             capture_route=capture_route if outcome == "ok" else None,
+            fingerprint_error=fingerprint_error,
         )
         if ledger_path is not None:
             append_replay_ledger_entry(
@@ -435,8 +473,14 @@ def run_replay_capture(
                     reason=f"got {frame.sample_rate}Hz, expected {expected_sample_rate}Hz",
                 )
             if _rms(frame.samples) >= rms_threshold:
+                window_samples = _window_samples(window_len, frame.sample_rate)
+                # Room for the window plus the read that crosses it: the ring
+                # must not evict here, or its total hovers just under a window
+                # that the read size does not divide and the loop never ends
+                # (a live run hung on its first track, 2026-12-04).
                 sink = RingBufferSink(
-                    max_seconds=window_len,
+                    max_seconds=window_len
+                    + max(poll_interval_s, frame.samples.shape[0] / frame.sample_rate),
                     sample_rate=frame.sample_rate,
                     channels=frame.samples.shape[1],
                 )
@@ -448,7 +492,7 @@ def run_replay_capture(
             _pause()
             return _finish("silent", reason="no signal above threshold before max wait")
 
-        while sink.duration_s < window_len:
+        while sink.total_samples < window_samples:
             if (stop := _interrupted()) is not None:
                 return _finish(stop, reason=_STOP_REASON if stop == "stopped" else _YIELD_REASON)
             frame = capture.read(poll_interval_s)
@@ -471,11 +515,11 @@ def run_replay_capture(
             logger.exception("capture.stop() failed in the capture's finally")
         _release_keep_awake(keep_awake)
 
-    pcm = sink.read_all()
-    if sink.duration_s + 1e-9 < window_len:
+    if sink.total_samples < window_samples:
         return _finish(
             "short", reason=f"captured {sink.duration_s:.2f}s < window {window_len:.2f}s"
         )
+    pcm = sink.read_all()[:window_samples]  # the read that crossed the window overshoots
     if _rms(pcm) < rms_threshold:
         return _finish("silent", reason=f"rms below threshold {rms_threshold}")
 
@@ -494,6 +538,17 @@ def run_replay_capture(
             input_rms=inference.input_rms,
             capture_route=capture_route,
         )
+        # #270: near-dup evidence beside the analysis record (pool when set),
+        # keyed by the queue's track_id. Best-effort: a failure is journaled
+        # on the ok entry, never a reason to discard the capture.
+        fingerprint_error: str | None = None
+        try:
+            raw_fingerprint, fp_duration_s = raw_fingerprint_fn(pcm, sink.sample_rate)
+            store.write_fingerprint(
+                track_id=track_id, fingerprint=raw_fingerprint, duration_s=fp_duration_s
+            )
+        except Exception as exc:
+            fingerprint_error = f"{type(exc).__name__}: {exc}"
         # #276 AC5: exactly one window-probe line per accepted capture, written
         # here rather than by a rider (decision (a), 16.11). Same buffer, and the
         # long leg is the embedding just computed.
@@ -520,7 +575,9 @@ def run_replay_capture(
             )
     except Exception as exc:  # #279 AC4: a post-capture failure is this track's error
         return _finish("error", reason=f"{type(exc).__name__}: {exc}")
-    return _finish("ok", reason=None, analysis_path=analysis_path)
+    return _finish(
+        "ok", reason=None, analysis_path=analysis_path, fingerprint_error=fingerprint_error
+    )
 
 
 def process_replay_queue(
@@ -543,15 +600,20 @@ def process_replay_queue(
     keep_awake: KeepAwake | None = None,
     pause_poll_s: float = DEFAULT_PAUSE_POLL_S,
     sleep: Callable[[float], None] = time.sleep,
+    notifier: Notifier | None = None,
+    retryable_play_failure: Callable[[str | None], bool] | None = None,
     **run_kwargs,
 ) -> list[ReplayCaptureOutcome]:
     """Drive ``queue`` (mutable, drained in place -- mirrors the CLI's
     existing ``_cmd_automated_playback`` requeue-via-append idiom) through
     :func:`run_replay_capture`, re-queuing a ``silent``/``short``/``error``
     track up to ``requeue_limit`` times (AC3; ``error`` spends a requeue,
-    Пётр 16.11). A ``yielded`` track goes to the back of the queue and
-    journals ``requeued`` (reason ``yielded``) without spending its requeue
-    (#276); a ``stopped`` one is not requeued.
+    Пётр 16.11). A ``play_failed`` track is requeued the same way only when
+    ``retryable_play_failure`` says its reason is transient (#281: the
+    Spotify driver's stale-device 404 and busy account); without it, never.
+    A ``yielded``
+    track goes to the back of the queue and journals ``requeued`` (reason
+    ``yielded``) without spending its requeue (#276); a ``stopped`` one is not requeued.
 
     Run control (#279): ``control_source`` is wrapped in one
     :class:`~music_intel_mcp.replay_control.RunControl`, polled before each
@@ -563,7 +625,9 @@ def process_replay_queue(
     released at run end whatever happens. With ``journal_path`` set, the run
     ends with one journal line, ``track_id`` :data:`RUN_TRACK_ID`, outcome
     ``run_stopped`` and a :data:`RunStopReason` -- not written when an
-    exception (``KeyboardInterrupt``) propagates.
+    exception (``KeyboardInterrupt``) propagates. The same stop shows one
+    local notification through ``notifier`` (#280); a failing notifier is
+    logged and never loses the journal line.
 
     When ``ledger_path`` is given, each play attempt appends one window to the
     replay ledger (#276; appended, never overwritten, so windows survive
@@ -648,7 +712,11 @@ def process_replay_queue(
 
             if outcome.outcome == "yielded":
                 _requeued(track, outcome.track_id, "yielded")
-            elif outcome.outcome in _REQUEUED_OUTCOMES:
+            elif outcome.outcome in _REQUEUED_OUTCOMES or (
+                outcome.outcome == "play_failed"
+                and retryable_play_failure is not None
+                and retryable_play_failure(outcome.reason)
+            ):
                 n = requeue_counts.get(outcome.track_id, 0)
                 if n < requeue_limit:
                     requeue_counts[outcome.track_id] = n + 1
@@ -668,6 +736,11 @@ def process_replay_queue(
             started_at=run_started_at,
             ended_at=now(),
             reason=stop_reason,
+        )
+        notify_safely(
+            notifier,
+            "Replay run ended",
+            f"reason: {stop_reason}; {len(results)} attempt(s)",
         )
     finally:
         _release_keep_awake(keep_awake)

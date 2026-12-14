@@ -50,6 +50,15 @@ class KeepAwake(Protocol):
     def release(self) -> None: ...
 
 
+@runtime_checkable
+class Notifier(Protocol):
+    """Shows a local notification (#280: a run stop or a failed audibility
+    check). Callers go through ``replay_guards.notify_safely``, so a failing
+    notifier never ends a run."""
+
+    def notify(self, title: str, message: str) -> None: ...
+
+
 class NullKeepAwake:
     """No-op :class:`KeepAwake` -- the default when no seam is supplied."""
 

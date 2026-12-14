@@ -285,6 +285,32 @@ def test_account_is_busy_false_when_nothing_playing():
         assert client.account_is_busy() is False
 
 
+def test_own_device_still_playing_is_not_busy_when_ignored():
+    """#281: the replay device's own previous track (a lagging or failed
+    pause) must not block the next play on that same device."""
+    client = _client()
+    with respx.mock(assert_all_called=True) as router:
+        router.get(SPOTIFY_PLAYER_URL).mock(
+            return_value=httpx.Response(200, json={"is_playing": True, "device": {"id": "dev1"}})
+        )
+        assert client.account_is_busy(ignore_device_id="dev1") is False
+        assert client.account_is_busy() is True
+
+
+def test_another_device_playing_is_busy_even_with_an_ignored_device():
+    client = _client()
+    with respx.mock(assert_all_called=True) as router:
+        router.get(SPOTIFY_PLAYER_URL).mock(
+            return_value=httpx.Response(200, json={"is_playing": True, "device": {"id": "other"}})
+        )
+        assert client.account_is_busy(ignore_device_id="dev1") is True
+
+
+def test_device_id_exposes_the_resolved_device():
+    assert _client("dev1").device_id == "dev1"
+    assert _client(None).device_id is None
+
+
 def test_pause_calls_player_pause_endpoint():
     client = _client()
     with respx.mock(assert_all_called=True) as router:
