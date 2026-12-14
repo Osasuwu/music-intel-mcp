@@ -25,7 +25,13 @@ holds and ``continue`` otherwise; it never answers ``stop``.
   ``PLAYING`` session whose app has audio sessions that are all silent is the
   Spotify Connect phantom (#275) and does not yield. A ``PLAYING`` session
   whose app has no audio session at all keeps the locked rule (it yields): the
-  peak meter can only refine the rule where it has evidence. Owner's answers
+  peak meter can only refine the rule where it has evidence. A ``PLAYING``
+  session whose title and artist match a track the replay itself started
+  (:class:`ReplayOwnTracks`) is the replay's own mirror and never yields,
+  whatever its audio sessions show (#310: with no ``Spotify.exe`` audio
+  session the phantom fell under the locked rule and the run yielded to
+  itself every cycle). A session showing any other track still yields.
+  Owner's answers
   on #280 (2026-12-04): pycaw/comtypes for Core Audio; yield on ``PLAYING`` and
   rendering. The quiet window restarts at each rendering poll, which absorbs a
   quiet passage that reads silent for a poll (the counter raised there).
@@ -46,6 +52,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -53,6 +60,7 @@ from pathlib import Path
 from typing import Protocol
 from xml.sax.saxutils import escape
 
+from .models import TrackRef
 from .nowplaying import _app_stem
 from .replay_control import ControlSignal, Notifier
 from .store import UserStore
@@ -64,6 +72,11 @@ QUIET_RESUME_S = 30.0
 
 PEAK_RENDERING = 1e-3
 """A session peak above this counts as rendering audio. The phantom reads 0.0."""
+
+OWN_TRACKS_REMEMBERED = 2
+"""How many of the replay's latest tracks count as its own mirror (#310): the
+current one and the one before it, so a mirror whose ``PLAYING`` status
+updates a poll before its title does not read as the participant."""
 
 TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
 """A registered AUMID an unpackaged process can show toasts under (PowerShell's)."""
@@ -88,6 +101,8 @@ class EndpointView:
 class SmtcSessionView:
     app_id: str
     playing: bool
+    title: str = ""
+    artist: str = ""
 
 
 @dataclass(frozen=True)
@@ -141,6 +156,54 @@ class AudibilityCheck:
         return GuardResult(False, f"{self._stem} plays unmuted on the default endpoint")
 
 
+def _norm(text: str) -> str:
+    return " ".join(text.casefold().split())
+
+
+class ReplayOwnTracks:
+    """The tracks the replay itself started, the latest
+    :data:`OWN_TRACKS_REMEMBERED` of them (#310).
+
+    An SMTC session showing one of them is the replay's own playback mirrored
+    into another app (the Spotify Connect phantom of desktop Spotify on the
+    replay account), not the participant listening. A session matches when its
+    title equals the track's name and one artist string contains the other
+    (SMTC may list every artist where the queue has the first, or the other way
+    round), both compared case- and whitespace-insensitively. An empty title or
+    artist never matches."""
+
+    def __init__(self, remember: int = OWN_TRACKS_REMEMBERED) -> None:
+        self._tracks: deque[tuple[str, str]] = deque(maxlen=remember)
+
+    def note(self, track: TrackRef) -> None:
+        self._tracks.append((_norm(track.name), _norm(track.artist)))
+
+    def matches(self, title: str, artist: str) -> bool:
+        title, artist = _norm(title), _norm(artist)
+        if not title or not artist:
+            return False
+        return any(
+            name == title and bool(own) and (own in artist or artist in own)
+            for name, own in self._tracks
+        )
+
+
+class OwnTrackRecordingDriver:
+    """A :class:`~music_intel_mcp.replay_capture.ReplayDriver` that notes each
+    track into ``own_tracks`` once the inner driver has accepted its play."""
+
+    def __init__(self, inner, own_tracks: ReplayOwnTracks) -> None:
+        self._inner = inner
+        self._own = own_tracks
+
+    def play(self, track: TrackRef) -> None:
+        self._inner.play(track)
+        self._own.note(track)
+
+    def pause(self) -> None:
+        self._inner.pause()
+
+
 class SmtcYield:
     def __init__(
         self,
@@ -148,12 +211,14 @@ class SmtcYield:
         read_peaks: Callable[[], dict[str, float]],
         *,
         browser_stem: str,
+        own_tracks: ReplayOwnTracks | None = None,
         quiet_resume_s: float = QUIET_RESUME_S,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._read_smtc = read_smtc
         self._read_peaks = read_peaks
         self._stem = browser_stem.lower()
+        self._own = own_tracks
         self._quiet_resume_s = quiet_resume_s
         self._clock = clock
         self._last_listening: float | None = None
@@ -165,7 +230,7 @@ class SmtcYield:
             playing = [
                 s.app_id
                 for s in self._read_smtc()
-                if s.playing and _app_stem(s.app_id) != self._stem
+                if s.playing and _app_stem(s.app_id) != self._stem and not self._is_own(s)
             ]
             if not playing:
                 return None
@@ -181,6 +246,9 @@ class SmtcYield:
             if stem not in peaks or peaks[stem] > PEAK_RENDERING:
                 return app_id
         return None
+
+    def _is_own(self, session: SmtcSessionView) -> bool:
+        return self._own is not None and self._own.matches(session.title, session.artist)
 
     def should_pause(self) -> bool:
         now = self._clock()
@@ -377,23 +445,35 @@ def read_smtc_sessions() -> list[SmtcSessionView]:  # pragma: no cover - Windows
     out = []
     for session in manager.get_sessions():
         info = session.get_playback_info()
+        playing = info is not None and info.playback_status == PlaybackStatus.PLAYING
+        title = artist = ""
+        if playing:  # only a PLAYING session can yield, so only it needs a title (#310)
+            props = _await(session.try_get_media_properties_async())
+            title, artist = props.title or "", props.artist or ""
         out.append(
             SmtcSessionView(
                 app_id=session.source_app_user_model_id,
-                playing=info is not None and info.playback_status == PlaybackStatus.PLAYING,
+                playing=playing,
+                title=title,
+                artist=artist,
             )
         )
     return out
 
 
 def build_replay_guards(
-    store: UserStore, *, browser_app_id: str, notifier: Notifier | None = None
+    store: UserStore,
+    *,
+    browser_app_id: str,
+    notifier: Notifier | None = None,
+    own_tracks: ReplayOwnTracks | None = None,
 ) -> ReplayGuards:  # pragma: no cover - wires the Windows readers
-    """The production guards for the replay browser named by its SMTC AUMID."""
+    """The production guards for the replay browser named by its SMTC AUMID.
+    ``own_tracks`` is the log the replay's driver notes its tracks into (#310)."""
     stem = _app_stem(browser_app_id)
     return ReplayGuards(
         AudibilityCheck(read_default_endpoint, browser_stem=stem),
-        SmtcYield(read_smtc_sessions, read_render_peaks, browser_stem=stem),
+        SmtcYield(read_smtc_sessions, read_render_peaks, browser_stem=stem, own_tracks=own_tracks),
         journal_path=replay_guard_journal_path(store),
         notifier=notifier,
     )
