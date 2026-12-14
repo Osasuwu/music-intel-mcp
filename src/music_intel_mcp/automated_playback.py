@@ -181,19 +181,32 @@ class SpotifyPlaybackClient:
                 return self._device_id
         raise DeviceNotFoundError(device_name)
 
-    def account_is_busy(self) -> bool:
+    @property
+    def device_id(self) -> str | None:
+        """The device :meth:`play` targets, once resolved."""
+        return self._device_id
+
+    def account_is_busy(self, *, ignore_device_id: str | None = None) -> bool:
         """True iff ``GET /me/player`` reports playback already in progress on
         *any* device (#159 AC2) -- a play must defer rather than interrupt
         whatever the account is already doing. Spotify returns 204 with an
         empty body for a quiet account, so that case (and ``is_playing``
-        missing/false) reads as not-busy."""
+        missing/false) reads as not-busy.
+
+        ``ignore_device_id`` (#281): playback on that device does not count --
+        the replay device's own previous track, still reported playing after a
+        lagging or failed pause, is about to be replaced, not interrupted."""
         import httpx
 
         resp = httpx.get(SPOTIFY_PLAYER_URL, headers=self._headers(), timeout=self._timeout)
         resp.raise_for_status()
         if resp.status_code == 204 or not resp.content:
             return False
-        return bool(resp.json().get("is_playing", False))
+        state = resp.json()
+        if not state.get("is_playing", False):
+            return False
+        playing_on = (state.get("device") or {}).get("id")
+        return ignore_device_id is None or playing_on != ignore_device_id
 
     def play(self, track_id: str) -> None:
         import httpx

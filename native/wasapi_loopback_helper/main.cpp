@@ -27,6 +27,8 @@
 #include <audioclientactivationparams.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
+#include <mmreg.h>
+#include <ksmedia.h>
 #include <objbase.h>
 #include <io.h>
 #include <fcntl.h>
@@ -90,6 +92,38 @@ void writeHeaderAndFlush(uint32_t status, uint32_t sampleRate, uint32_t channels
     uint32_t header[4] = {status, sampleRate, channels, bitsPerSample};
     fwrite(header, sizeof(header), 1, stdout);
     fflush(stdout);
+}
+
+// Channel count of the default render endpoint's shared-mode mix format,
+// or 0 if it cannot be read. Used by #298: on a multichannel endpoint
+// (5.1/7.1) asking process loopback for stereo makes Windows downmix with
+// normalised coefficients, which attenuates an ordinary stereo source by
+// ~11.5 dB (measured 3.8x on a 7.1 headset endpoint). Capturing at the
+// endpoint's own channel count and keeping FL/FR avoids that downmix.
+UINT32 defaultRenderChannels(DWORD* channelMask) {
+    *channelMask = 0;
+    IMMDeviceEnumerator* enumerator = nullptr;
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                  __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&enumerator));
+    if (FAILED(hr) || !enumerator) return 0;
+    IMMDevice* device = nullptr;
+    hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+    enumerator->Release();
+    if (FAILED(hr) || !device) return 0;
+    IAudioClient* client = nullptr;
+    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&client));
+    device->Release();
+    if (FAILED(hr) || !client) return 0;
+    WAVEFORMATEX* mix = nullptr;
+    hr = client->GetMixFormat(&mix);
+    client->Release();
+    if (FAILED(hr) || !mix) return 0;
+    UINT32 channels = mix->nChannels;
+    if (mix->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mix->cbSize >= 22) {
+        *channelMask = reinterpret_cast<WAVEFORMATEXTENSIBLE*>(mix)->dwChannelMask;
+    }
+    CoTaskMemFree(mix);
+    return channels;
 }
 
 int fail(uint32_t hr) {
@@ -164,18 +198,48 @@ int wmain(int argc, wchar_t* argv[]) {
     IAudioClient* audioClient = handler->audioClient;
     audioClient->AddRef();  // keep our own ref independent of handler's dtor
 
-    WAVEFORMATEX format = {};
-    format.wFormatTag = WAVE_FORMAT_PCM;
-    format.nChannels = 2;
-    format.nSamplesPerSec = 44100;
-    format.wBitsPerSample = 16;
-    format.nBlockAlign = static_cast<WORD>(format.nChannels * format.wBitsPerSample / 8);
-    format.nAvgBytesPerSec = format.nSamplesPerSec * format.nBlockAlign;
+    // Output is always interleaved stereo 16-bit 44.1 kHz. The capture
+    // format matches the endpoint's channel count when it is wider than
+    // stereo (#298) — see defaultRenderChannels().
+    const WORD outChannels = 2;
+    DWORD endpointMask = 0;
+    UINT32 endpointChannels = defaultRenderChannels(&endpointMask);
+    WORD captureChannels = (endpointChannels > 2 && endpointChannels <= 16)
+        ? static_cast<WORD>(endpointChannels) : outChannels;
 
-    hr = audioClient->Initialize(
-        AUDCLNT_SHAREMODE_SHARED,
-        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
-        0, 0, &format, nullptr);
+    // Multichannel requests use WAVEFORMATEXTENSIBLE carrying the endpoint's
+    // own speaker mask; plain stereo keeps the original WAVEFORMATEX.
+    auto makeFormat = [endpointMask](WORD channels) {
+        WAVEFORMATEXTENSIBLE f = {};
+        f.Format.nChannels = channels;
+        f.Format.nSamplesPerSec = 44100;
+        f.Format.wBitsPerSample = 16;
+        f.Format.nBlockAlign = static_cast<WORD>(channels * 16 / 8);
+        f.Format.nAvgBytesPerSec = f.Format.nSamplesPerSec * f.Format.nBlockAlign;
+        if (channels > 2) {
+            f.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+            f.Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
+            f.Samples.wValidBitsPerSample = 16;
+            f.dwChannelMask = endpointMask;
+            f.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+        } else {
+            f.Format.wFormatTag = WAVE_FORMAT_PCM;
+        }
+        return f;
+    };
+    const DWORD streamFlags =
+        AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
+
+    WAVEFORMATEXTENSIBLE fmtx = makeFormat(captureChannels);
+    hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 0, 0, &fmtx.Format, nullptr);
+    if (FAILED(hr) && captureChannels != outChannels) {
+        // Multichannel init refused: fall back to the plain stereo request
+        // (attenuated on a multichannel endpoint, but capture still works).
+        captureChannels = outChannels;
+        fmtx = makeFormat(captureChannels);
+        hr = audioClient->Initialize(AUDCLNT_SHAREMODE_SHARED, streamFlags, 0, 0, &fmtx.Format, nullptr);
+    }
+    const WAVEFORMATEX& format = fmtx.Format;
     if (FAILED(hr)) {
         int rc = fail(static_cast<uint32_t>(hr));
         audioClient->Release();
@@ -219,9 +283,10 @@ int wmain(int argc, wchar_t* argv[]) {
 
     // Activation + Initialize + Start all succeeded — announce the format
     // and start streaming. Everything before this point is silent on stdout.
-    writeHeaderAndFlush(0, format.nSamplesPerSec, format.nChannels, format.wBitsPerSample);
+    writeHeaderAndFlush(0, format.nSamplesPerSec, outChannels, format.wBitsPerSample);
 
     std::vector<BYTE> zeros;
+    std::vector<int16_t> stereo;
     ULONGLONG startTick = GetTickCount64();
     ULONGLONG maxMs = static_cast<ULONGLONG>(maxSeconds * 1000.0);
 
@@ -242,7 +307,7 @@ int wmain(int argc, wchar_t* argv[]) {
                 break;
             }
 
-            DWORD bytes = framesAvailable * format.nBlockAlign;
+            DWORD bytes = framesAvailable * outChannels * (format.wBitsPerSample / 8);
             if (flags & AUDCLNT_BUFFERFLAGS_SILENT) {
                 // Silent packets aren't guaranteed a valid data pointer —
                 // the client is expected to synthesize silence itself.
@@ -250,8 +315,18 @@ int wmain(int argc, wchar_t* argv[]) {
                     zeros.assign(bytes, 0);
                 }
                 fwrite(zeros.data(), 1, bytes, stdout);
-            } else {
+            } else if (captureChannels == outChannels) {
                 fwrite(data, 1, bytes, stdout);
+            } else {
+                // Keep FL/FR (the first two channels in WAVEFORMATEXTENSIBLE
+                // order) of each multichannel frame.
+                const int16_t* in = reinterpret_cast<const int16_t*>(data);
+                stereo.resize(static_cast<size_t>(framesAvailable) * outChannels);
+                for (UINT32 i = 0; i < framesAvailable; ++i) {
+                    stereo[2 * i] = in[i * captureChannels];
+                    stereo[2 * i + 1] = in[i * captureChannels + 1];
+                }
+                fwrite(stereo.data(), 1, bytes, stdout);
             }
             captureClient->ReleaseBuffer(framesAvailable);
         }

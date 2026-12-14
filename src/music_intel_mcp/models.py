@@ -231,8 +231,9 @@ class CategoryWeights(BaseModel):
     decision 7b3adb41). V0 default = {audio,temporal,scene}=1, others null.
 
     ``timbre`` defaults to 0.5, not 1.0 or null (#162): unlike audio/scene/
-    temporal it has no confidence/coverage floor system or ``Validator`` yet,
-    so it is recorded as live but half-trusted until one exists."""
+    temporal it has no ``Validator`` yet -- its roots' pass flags are computed
+    against the floors (#269), but a failing root is not demoted -- so it is
+    recorded as live but half-trusted until one exists."""
 
     model_config = ConfigDict(extra="forbid")
 

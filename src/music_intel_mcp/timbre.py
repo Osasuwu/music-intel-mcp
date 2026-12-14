@@ -18,11 +18,14 @@ timbre coverage as the share of valid plays with a selected record.
 :func:`derive_timbre_roots` (#162, decision 945459ac reopened) is a pure
 function of the records it is given and emits one
 ``Root(category="timbre")`` per resulting ``TimbreCluster``;
-``analyzer.analyze`` is its caller. No ``Validator`` exists yet for this
-category (unlike audio/scene/temporal), so every emitted root is
-unconditionally ``classification="root"`` with
-``coverage_pass``/``confidence_pass`` both ``True`` and caveats marking
-it proxy / preliminary and noting the missing floor system.
+``analyzer.analyze`` is its caller. No ``Validator`` runs for this
+category (unlike audio/scene/temporal), so every emitted root stays
+``classification="root"``; its ``coverage_pass`` and ``confidence_pass``
+are computed against the same floors the ``Validator`` uses
+(``ValidationParams``: cluster share vs the root coverage floor, mean
+HDBSCAN membership probability vs the confidence floor, #269 D21), and a
+root that fails either carries a caveat saying so. Every timbre root is
+also marked proxy / preliminary.
 """
 
 from __future__ import annotations
@@ -34,7 +37,14 @@ import numpy as np
 from sklearn.cluster import HDBSCAN
 
 from .inference import EMBEDDING_SPACE_VERSION
-from .models import Evidence, ListenEvent, Root, TemporalStability, ValidationScores
+from .models import (
+    Evidence,
+    ListenEvent,
+    Root,
+    TemporalStability,
+    ValidationParams,
+    ValidationScores,
+)
 from .shared_store import canonical_track_id
 from .store import AudioAnalysisRecord
 from .temporal import _is_valid
@@ -232,6 +242,7 @@ def derive_timbre_roots(
     min_samples: int | None = None,
     top_tags_count: int = DEFAULT_TOP_TAGS_COUNT,
     sample_track_count: int = DEFAULT_SAMPLE_TRACK_COUNT,
+    validation_params: ValidationParams | None = None,
 ) -> list[Root]:
     """#162: one ``Root(category="timbre")`` per embedding cluster of
     ``records``. #264 AC1: a pure function of the records it is given — the
@@ -242,6 +253,7 @@ def derive_timbre_roots(
         min_samples=min_samples,
         top_tags_count=top_tags_count,
         sample_track_count=sample_track_count,
+        validation_params=validation_params,
     )[0]
 
 
@@ -252,9 +264,12 @@ def derive_timbre_roots_with_stats(
     min_samples: int | None = None,
     top_tags_count: int = DEFAULT_TOP_TAGS_COUNT,
     sample_track_count: int = DEFAULT_SAMPLE_TRACK_COUNT,
+    validation_params: ValidationParams | None = None,
 ) -> tuple[list[Root], TimbreDerivation]:
     """``derive_timbre_roots`` plus the clustering counts, so the analyzer can
-    log a selection that produced no cluster (transparent rejection)."""
+    log a selection that produced no cluster (transparent rejection).
+    ``validation_params`` supplies the coverage/confidence floors each root is
+    judged against (#269 D21); the defaults when omitted."""
     derivation = derive_timbre_clusters(
         list(records),
         min_cluster_size=min_cluster_size,
@@ -262,8 +277,9 @@ def derive_timbre_roots_with_stats(
         top_tags_count=top_tags_count,
         sample_track_count=sample_track_count,
     )
+    floors = validation_params or ValidationParams()
     roots = [
-        _build_timbre_root(cluster, rank, n_clustered=derivation.n_clustered)
+        _build_timbre_root(cluster, rank, n_clustered=derivation.n_clustered, floors=floors)
         for rank, cluster in enumerate(derivation.clusters, start=1)
     ]
     return roots, derivation
@@ -274,7 +290,9 @@ def _humanize_tag(tag: str) -> str:
     return segment.replace("-", " ").replace("_", " ").title()
 
 
-def _build_timbre_root(cluster: TimbreCluster, rank: int, *, n_clustered: int) -> Root:
+def _build_timbre_root(
+    cluster: TimbreCluster, rank: int, *, n_clustered: int, floors: ValidationParams
+) -> Root:
     humanized_tags = [_humanize_tag(t["tag"]) for t in cluster.top_tags]
     label = humanized_tags[0] if humanized_tags else f"Timbre Cluster {rank}"
     if humanized_tags:
@@ -288,6 +306,28 @@ def _build_timbre_root(cluster: TimbreCluster, rank: int, *, n_clustered: int) -
             "profile with no dominant descriptive tags."
         )
     share = cluster.cluster_size / n_clustered if n_clustered else 0.0
+    # #269 D21: the same floors (and comparisons) the Validator applies to
+    # audio/scene/temporal candidates, computed from this cluster.
+    root_floor = floors.coverage_floors["root"]
+    coverage_pass = share >= root_floor
+    confidence_pass = cluster.confidence >= floors.confidence_floor
+    caveats = [
+        "proxy / preliminary: one embedding space only, not a full root model (#264)",
+        "partly validated: only the coverage and confidence floors are checked; no "
+        "timbre Validator runs, so the evidence-count floor and temporal stability "
+        "are not applied (#162, #269)",
+    ]
+    if not coverage_pass:
+        caveats.append(
+            f"below the coverage floor: this sound holds {cluster.cluster_size} of the "
+            f"{n_clustered} tracks clustered (noise points included), a share of "
+            f"{share:.3f}, under the root floor {root_floor} (#269)"
+        )
+    if not confidence_pass:
+        caveats.append(
+            f"below the confidence floor: mean cluster membership {cluster.confidence:.2f}, "
+            f"under the {floors.confidence_floor:.2f} a root needs (#269)"
+        )
     return Root(
         id=f"r-timbre-{rank}",
         category="timbre",
@@ -307,12 +347,8 @@ def _build_timbre_root(cluster: TimbreCluster, rank: int, *, n_clustered: int) -
         validation_scores=ValidationScores(
             confidence=cluster.confidence,
             temporal_stability=TemporalStability(status="not_evaluated", score=None),
-            coverage_pass=True,
-            confidence_pass=True,
+            coverage_pass=coverage_pass,
+            confidence_pass=confidence_pass,
         ),
-        caveats=[
-            "proxy / preliminary: one embedding space only, not a full root model (#264)",
-            "timbre roots are unvalidated: no confidence/coverage floor system "
-            "implemented yet (#162)",
-        ],
+        caveats=caveats,
     )

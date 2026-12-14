@@ -1,0 +1,399 @@
+"""Replay guards (#280, S4): the ``control_source`` behind run control.
+
+:class:`ReplayGuards` is the callable :func:`~music_intel_mcp.replay_capture.process_replay_queue`
+takes as ``control_source``. Run control polls it before each track, before
+every capture read and on every re-poll during a pause, so both guards run at
+start, at every poll and at resume. It answers ``pause`` while either guard
+holds and ``continue`` otherwise; it never answers ``stop``.
+
+* **Audibility check** (:class:`AudibilityCheck`) — replay never plays
+  audibly. The capture route is per-app output to an endpoint nobody hears
+  (#275), so the check reads the *default* render endpoint. It passes when that
+  endpoint is muted, or every active session of the replay browser on it is
+  muted, or the replay browser has no active session on it. A session left
+  inactive on the default endpoint after per-app rerouting renders nothing and
+  counts as no session. A read error counts as unmuted, so it fails. Once it
+  has failed, "no active session" no longer passes: the pause that followed
+  silenced the browser, so only a mute (endpoint or browser session) clears
+  the failure, and the run otherwise waits. Sessions are matched by exe stem,
+  so the replay browser must not be one the participant listens in.
+* **SMTC yield** (:class:`SmtcYield`) — replay steps aside when the
+  participant listens. A non-replay SMTC session that is ``PLAYING`` *and*
+  rendering audio (an active Core Audio session of that app above
+  :data:`PEAK_RENDERING`, on any active render endpoint) starts a yield; replay
+  resumes once no such session has been seen for :data:`QUIET_RESUME_S`. A
+  ``PLAYING`` session whose app has audio sessions that are all silent is the
+  Spotify Connect phantom (#275) and does not yield. A ``PLAYING`` session
+  whose app has no audio session at all keeps the locked rule (it yields): the
+  peak meter can only refine the rule where it has evidence. Owner's answers
+  on #280 (2026-12-04): pycaw/comtypes for Core Audio; yield on ``PLAYING`` and
+  rendering. The quiet window restarts at each rendering poll, which absorbs a
+  quiet passage that reads silent for a poll (the counter raised there).
+
+Journal: ``replay_guard_journal.jsonl`` under the data root gets one line for
+every failing check and one for every change of a guard's result (so the
+first check, each failure and each recovery are on record, and a steady pass
+adds nothing). A failed audibility check also shows a local Windows
+notification, once per failure episode; a run stop shows one from
+:func:`process_replay_queue`.
+
+The Windows readers at the bottom are thin Core Audio / SMTC calls, checked
+against a live session; the logic above them is tested with fakes.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Protocol
+from xml.sax.saxutils import escape
+
+from .nowplaying import _app_stem
+from .replay_control import ControlSignal, Notifier
+from .store import UserStore
+
+logger = logging.getLogger(__name__)
+
+QUIET_RESUME_S = 30.0
+"""Grill 2026-11-03 D2a: replay resumes after 30 s with nobody listening."""
+
+PEAK_RENDERING = 1e-3
+"""A session peak above this counts as rendering audio. The phantom reads 0.0."""
+
+TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
+"""A registered AUMID an unpackaged process can show toasts under (PowerShell's)."""
+
+
+@dataclass(frozen=True)
+class AudioSessionView:
+    """One Core Audio session: the owning process's exe stem, state, mute."""
+
+    stem: str
+    active: bool
+    muted: bool
+
+
+@dataclass(frozen=True)
+class EndpointView:
+    muted: bool
+    sessions: tuple[AudioSessionView, ...]
+
+
+@dataclass(frozen=True)
+class SmtcSessionView:
+    app_id: str
+    playing: bool
+
+
+@dataclass(frozen=True)
+class GuardResult:
+    passed: bool
+    reason: str
+
+
+def replay_guard_journal_path(store: UserStore) -> Path:
+    return store.root / "replay_guard_journal.jsonl"
+
+
+class AudibilityCheck:
+    def __init__(
+        self, read_default_endpoint: Callable[[], EndpointView], *, browser_stem: str
+    ) -> None:
+        self._read = read_default_endpoint
+        self._stem = browser_stem.lower()
+        self._failed = False
+
+    def run(self) -> GuardResult:
+        result = self._check()
+        self._failed = not result.passed
+        return result
+
+    def _check(self) -> GuardResult:
+        try:
+            view = self._read()
+        except Exception as exc:  # noqa: BLE001 -- a read error counts as unmuted
+            return GuardResult(False, f"read error counts as unmuted: {exc}")
+        if view.muted:
+            return GuardResult(True, "default endpoint muted")
+        browser = [s for s in view.sessions if s.stem.lower() == self._stem]
+        live = [s for s in browser if s.active]
+        if live and all(s.muted for s in live):
+            return GuardResult(True, f"{self._stem} session muted on the default endpoint")
+        if not live and self._failed:
+            # The pause that followed the failure silenced the browser, so
+            # "no active session" proves nothing about the route; resuming on
+            # it would leak audible replay every cycle (#280 review). Only a
+            # mute clears a failure; otherwise the run waits.
+            if browser and all(s.muted for s in browser):
+                return GuardResult(True, f"{self._stem} session muted on the default endpoint")
+            return GuardResult(
+                False,
+                f"{self._stem} was audible on the default endpoint; still paused -- fix the "
+                "route (or mute) to resume",
+            )
+        if not live:
+            return GuardResult(True, f"no active {self._stem} session on the default endpoint")
+        return GuardResult(False, f"{self._stem} plays unmuted on the default endpoint")
+
+
+class SmtcYield:
+    def __init__(
+        self,
+        read_smtc: Callable[[], Iterable[SmtcSessionView]],
+        read_peaks: Callable[[], dict[str, float]],
+        *,
+        browser_stem: str,
+        quiet_resume_s: float = QUIET_RESUME_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._read_smtc = read_smtc
+        self._read_peaks = read_peaks
+        self._stem = browser_stem.lower()
+        self._quiet_resume_s = quiet_resume_s
+        self._clock = clock
+        self._last_listening: float | None = None
+        self._read_failing = False
+        self.listening_app: str | None = None
+
+    def _listening(self) -> str | None:
+        try:
+            playing = [
+                s.app_id
+                for s in self._read_smtc()
+                if s.playing and _app_stem(s.app_id) != self._stem
+            ]
+            if not playing:
+                return None
+            peaks = {k.lower(): v for k, v in self._read_peaks().items()}
+        except Exception as exc:  # noqa: BLE001 -- a failed read must not stall the run
+            if not self._read_failing:  # log the change, not every poll
+                logger.warning("SMTC/peak read failed (%s); treated as nobody listening", exc)
+            self._read_failing = True
+            return None
+        self._read_failing = False
+        for app_id in playing:
+            stem = _app_stem(app_id)
+            if stem not in peaks or peaks[stem] > PEAK_RENDERING:
+                return app_id
+        return None
+
+    def should_pause(self) -> bool:
+        now = self._clock()
+        app = self._listening()
+        if app is not None:
+            self._last_listening = now
+            self.listening_app = app
+            return True
+        if self._last_listening is not None and now - self._last_listening < self._quiet_resume_s:
+            return True
+        self._last_listening = None
+        self.listening_app = None
+        return False
+
+
+class _Audibility(Protocol):
+    def run(self) -> GuardResult: ...
+
+
+class _Yield(Protocol):
+    def should_pause(self) -> bool: ...
+
+
+class ReplayGuards:
+    """The ``control_source``: audibility first, then the SMTC yield."""
+
+    def __init__(
+        self,
+        audibility: _Audibility,
+        smtc_yield: _Yield,
+        *,
+        journal_path: Path | None,
+        notifier: Notifier | None = None,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._audibility = audibility
+        self._yield = smtc_yield
+        self._journal_path = journal_path
+        self._notifier = notifier
+        self._now = now
+        self._last: dict[str, bool] = {}
+
+    def _record(self, guard: str, passed: bool, reason: str) -> None:
+        changed = self._last.get(guard) != passed
+        self._last[guard] = passed
+        if self._journal_path is None or (passed and not changed):
+            return
+        entry = {"ts": self._now().isoformat(), "guard": guard, "passed": passed, "reason": reason}
+        self._journal_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._journal_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+
+    def __call__(self) -> ControlSignal:
+        was_passing = self._last.get("audibility", True)
+        result = self._audibility.run()
+        self._record("audibility", result.passed, result.reason)
+        if not result.passed:
+            if was_passing:
+                notify_safely(
+                    self._notifier, "Replay paused: audibility check failed", result.reason
+                )
+            return "pause"
+        pause = self._yield.should_pause()
+        app = getattr(self._yield, "listening_app", None)
+        self._record(
+            "smtc_yield", not pause, f"listening on {app}" if pause else "nobody listening"
+        )
+        return "pause" if pause else "continue"
+
+
+def notify_safely(notifier: Notifier | None, title: str, message: str) -> None:
+    """Show a notification; a failing notifier is logged, never raised."""
+    if notifier is None:
+        return
+    try:
+        notifier.notify(title, message)
+    except Exception:  # noqa: BLE001
+        logger.exception("notification failed: %s", title)
+
+
+def toast_xml(title: str, message: str) -> str:
+    return (
+        '<toast><visual><binding template="ToastGeneric">'
+        f"<text>{escape(title)}</text><text>{escape(message)}</text>"
+        "</binding></visual></toast>"
+    )
+
+
+class WindowsToastNotifier:
+    """Local Windows toast through winsdk (decision D24c)."""
+
+    def __init__(self, app_id: str = TOAST_APP_ID) -> None:
+        self._app_id = app_id
+
+    def notify(self, title: str, message: str) -> None:  # pragma: no cover - Windows only
+        from winsdk.windows.data.xml.dom import XmlDocument
+        from winsdk.windows.ui.notifications import ToastNotification, ToastNotificationManager
+
+        doc = XmlDocument()
+        doc.load_xml(toast_xml(title, message))
+        ToastNotificationManager.create_toast_notifier(self._app_id).show(ToastNotification(doc))
+
+
+# --- Windows readers (Core Audio via pycaw/comtypes, SMTC via winsdk) -------
+
+
+def _exe_stem(pid: int) -> str:  # pragma: no cover - Windows only
+    import psutil
+
+    try:
+        return Path(psutil.Process(pid).name()).stem.lower()
+    except psutil.Error:
+        return ""
+
+
+def _activate(device, interface):  # pragma: no cover - Windows only
+    """``IMMDevice::Activate`` as ``interface``, holding its own reference.
+
+    ``QueryInterface``, never ``ctypes.cast``: a cast wraps the same COM
+    reference in a second Python owner, both release it when collected, and
+    each guard poll over-released the interface until it was freed under the
+    reader (an access violation in ``_ctypes.pyd`` mid-run)."""
+    from comtypes import CLSCTX_ALL
+
+    return device.Activate(interface._iid_, CLSCTX_ALL, None).QueryInterface(interface)
+
+
+def _sessions(device):  # pragma: no cover - Windows only
+    from pycaw.api.audiopolicy import IAudioSessionControl2, IAudioSessionManager2
+
+    mgr = _activate(device, IAudioSessionManager2)
+    enum = mgr.GetSessionEnumerator()
+    for i in range(enum.GetCount()):
+        ctl = enum.GetSession(i)
+        yield ctl, ctl.QueryInterface(IAudioSessionControl2)
+
+
+def read_default_endpoint() -> EndpointView:  # pragma: no cover - Windows only
+    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume, ISimpleAudioVolume
+
+    device = AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(
+        0, 1
+    )  # eRender, eMultimedia
+    volume = _activate(device, IAudioEndpointVolume)
+    sessions = tuple(
+        AudioSessionView(
+            stem=_exe_stem(c2.GetProcessId()),
+            active=c2.GetState() == 1,  # AudioSessionStateActive
+            muted=bool(ctl.QueryInterface(ISimpleAudioVolume).GetMute()),
+        )
+        for ctl, c2 in _sessions(device)
+    )
+    return EndpointView(muted=bool(volume.GetMute()), sessions=sessions)
+
+
+def read_render_peaks(
+    samples: int = 5, interval_s: float = 0.01
+) -> dict[str, float]:  # pragma: no cover
+    """Exe stem -> highest peak over its active sessions on every active render
+    endpoint, sampled ``samples`` times. A stem whose sessions are all inactive
+    maps to 0.0, so "has sessions, renders nothing" differs from "unknown"."""
+    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+
+    enumerator = AudioUtilities.GetDeviceEnumerator()
+    devices = enumerator.EnumAudioEndpoints(0, 1)  # eRender, DEVICE_STATE_ACTIVE
+    peaks: dict[str, float] = {}
+    meters = []
+    for i in range(devices.GetCount()):
+        for ctl, c2 in _sessions(devices.Item(i)):
+            stem = _exe_stem(c2.GetProcessId())
+            if not stem:
+                continue
+            peaks.setdefault(stem, 0.0)
+            if c2.GetState() == 1:
+                meters.append((stem, ctl.QueryInterface(IAudioMeterInformation)))
+    for _ in range(samples):
+        for stem, meter in meters:
+            peaks[stem] = max(peaks[stem], float(meter.GetPeakValue()))
+        time.sleep(interval_s)
+    return peaks
+
+
+def read_smtc_sessions() -> list[SmtcSessionView]:  # pragma: no cover - Windows only
+    from winsdk.windows.media.control import (
+        GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+    )
+    from winsdk.windows.media.control import (
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
+    )
+
+    from .nowplaying import _await
+
+    manager = _await(SessionManager.request_async())
+    out = []
+    for session in manager.get_sessions():
+        info = session.get_playback_info()
+        out.append(
+            SmtcSessionView(
+                app_id=session.source_app_user_model_id,
+                playing=info is not None and info.playback_status == PlaybackStatus.PLAYING,
+            )
+        )
+    return out
+
+
+def build_replay_guards(
+    store: UserStore, *, browser_app_id: str, notifier: Notifier | None = None
+) -> ReplayGuards:  # pragma: no cover - wires the Windows readers
+    """The production guards for the replay browser named by its SMTC AUMID."""
+    stem = _app_stem(browser_app_id)
+    return ReplayGuards(
+        AudibilityCheck(read_default_endpoint, browser_stem=stem),
+        SmtcYield(read_smtc_sessions, read_render_peaks, browser_stem=stem),
+        journal_path=replay_guard_journal_path(store),
+        notifier=notifier,
+    )

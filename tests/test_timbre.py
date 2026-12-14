@@ -16,7 +16,7 @@ from datetime import UTC, datetime
 import numpy as np
 
 from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
-from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef
+from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef, ValidationParams
 from music_intel_mcp.store import AudioAnalysisRecord
 from music_intel_mcp.timbre import (
     TimbreSource,
@@ -258,3 +258,91 @@ def test_derive_timbre_roots_emits_label_explanation_and_sample_tracks():
     electronic_samples = {s["track_id"] for s in by_label["Electronic"].evidence.sample_tracks}
     assert len(electronic_samples) == 3
     assert electronic_samples <= {f"spotify:e{i}" for i in range(4)}
+
+
+# --------------------------------------------------------------------------- #
+# #269 D21 -- a timbre root's coverage_pass / confidence_pass are computed from
+# its own cluster against the validation floors, and a failed floor is said.
+# --------------------------------------------------------------------------- #
+
+
+def _six_and_three() -> list[AudioAnalysisRecord]:
+    """Two tight neighbourhoods: 6 electronic (share 6/9) and 3 rock (3/9)."""
+    electronic = [
+        _rec(f"spotify:e{i}", [0.0 + 0.001 * i, 0.0], tags={"genre---electronic": 0.9})
+        for i in range(6)
+    ]
+    rock = [
+        _rec(f"spotify:r{i}", [10.0 + 0.001 * i, 10.0], tags={"genre---rock": 0.8})
+        for i in range(3)
+    ]
+    return electronic + rock
+
+
+def _by_label(roots):
+    return {root.structural_descriptor["label"]: root for root in roots}
+
+
+def _floor_caveats(root, floor: str) -> list[str]:
+    return [c for c in root.caveats if floor in c and "below" in c]
+
+
+# Root floor 0.5: the 6/9 cluster clears it, the 3/9 cluster does not.
+def test_timbre_root_coverage_pass_is_its_cluster_share_against_the_root_floor():
+    roots = _by_label(derive_timbre_roots(_six_and_three(), min_cluster_size=3))
+
+    assert roots["Electronic"].validation_scores.coverage_pass is True
+    assert roots["Rock"].validation_scores.coverage_pass is False
+    assert _floor_caveats(roots["Electronic"], "coverage") == []
+    assert len(_floor_caveats(roots["Rock"], "coverage")) == 1
+
+
+# Passing both floors is not full validation: the evidence-count floor and
+# temporal stability are never applied to timbre, and every root says so.
+def test_every_timbre_root_names_the_validator_gates_it_skips():
+    roots = derive_timbre_roots(_six_and_three(), min_cluster_size=3)
+
+    for root in roots:
+        skipped = [c for c in root.caveats if "evidence-count" in c and "temporal" in c]
+        assert len(skipped) == 1
+
+
+# The floor is read from the validation params, not hardcoded: lowering it
+# below 3/9 lets the small cluster pass too.
+def test_timbre_root_coverage_pass_reads_the_given_root_floor():
+    params = ValidationParams(
+        coverage_floors={"root": 0.3, "tendency": 0.2, "artifact_suspect": 0.0}
+    )
+    roots = _by_label(
+        derive_timbre_roots(_six_and_three(), min_cluster_size=3, validation_params=params)
+    )
+
+    assert roots["Rock"].validation_scores.coverage_pass is True
+    assert _floor_caveats(roots["Rock"], "coverage") == []
+
+
+# confidence_pass compares the cluster's measured confidence to the floor: a
+# floor just above it fails, a floor equal to it passes.
+def test_timbre_root_confidence_pass_compares_measured_confidence_to_the_floor():
+    measured = _by_label(derive_timbre_roots(_six_and_three(), min_cluster_size=3))
+    confidence = measured["Electronic"].validation_scores.confidence
+
+    above = _by_label(
+        derive_timbre_roots(
+            _six_and_three(),
+            min_cluster_size=3,
+            validation_params=ValidationParams(confidence_floor=confidence + 0.01),
+        )
+    )
+    at = _by_label(
+        derive_timbre_roots(
+            _six_and_three(),
+            min_cluster_size=3,
+            validation_params=ValidationParams(confidence_floor=confidence),
+        )
+    )
+
+    assert above["Electronic"].validation_scores.confidence_pass is False
+    assert len(_floor_caveats(above["Electronic"], "confidence")) == 1
+    assert at["Electronic"].validation_scores.confidence_pass is True
+    assert _floor_caveats(at["Electronic"], "confidence") == []

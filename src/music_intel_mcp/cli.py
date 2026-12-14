@@ -117,7 +117,6 @@ from .spotify_extended import (
 )
 from .spotify_extended import (
     SpotifyExtendedStats,
-    load_replay_ledger_windows,
     load_spotify_extended_dir,
 )
 from .store import PoolNotConfiguredError, UserStore, open_user_store
@@ -141,6 +140,8 @@ _SUPABASE_URL_ENV = "SUPABASE_URL"
 _SUPABASE_KEY_ENV = "SUPABASE_KEY"
 _SPOTIFY_CLIENT_ID_ENV = "SPOTIFY_CLIENT_ID"
 _SPOTIFY_CLIENT_SECRET_ENV = "SPOTIFY_CLIENT_SECRET"
+AUTOMATED_PLAYBACK_SCOPE = "automated-playback"
+"""The consent scope `automated-playback` checks, compared exactly (#276 AC3)."""
 
 
 def _open_store(args: argparse.Namespace) -> UserStore:
@@ -298,12 +299,10 @@ def _cmd_import_spotify(args: argparse.Namespace) -> int:
     store = _open_store(args)
     before = store.load_history()
     stats = SpotifyExtendedStats()
-    # #167 AC2: rows falling inside a replay-loop window are tagged
-    # agent-originated (not dropped) rather than imported as organic history.
-    from .replay_capture import replay_ledger_path
-
-    ledger_windows = load_replay_ledger_windows(replay_ledger_path(store))
-    imported = load_spotify_extended_dir(args.source, stats=stats, ledger_windows=ledger_windows)
+    # #276 AC2 (grill 2026-11-03 D3): replay runs on a dedicated account, so
+    # every row of a participant's own export is organic listening -- the
+    # replay ledger is an audit of the replay account, not applied here.
+    imported = load_spotify_extended_dir(args.source, stats=stats)
     # Source-scoped supersede (decision 23fcf92c): the authoritative Spotify export
     # replaces the thin IFTTT rows and any prior run of this importer — a play
     # logged by both is the *same* play — while events from every other source are
@@ -352,10 +351,6 @@ def _cmd_import_spotify(args: argparse.Namespace) -> int:
         )
         if stats.unparseable_samples:
             print(f"    unparseable e.g.: {stats.unparseable_samples}")
-    if stats.tagged_agent_originated:
-        # #167 AC3: rows inside a replay-loop window (#167 AC1/AC2) were tagged
-        # agent-originated, not dropped -- surfaced separately from the skip counts.
-        print(f"  ledger-tagged {stats.tagged_agent_originated} rows as agent-originated")
     return 0
 
 
@@ -1150,6 +1145,14 @@ def _cmd_overlap_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+# Journal outcomes that are bookkeeping, not capture attempts: a requeue line
+# repeats an attempt already counted, and the per-run `__run__` line (#279)
+# records why a run ended. A `yielded` attempt (#269 L7) gave way to organic
+# listening and is replayed from the back of the queue, so the replay is the
+# attempt; counting the yield too would inflate the weekly denominator.
+_NOT_ATTEMPTS = ("requeued", "run_stopped", "yielded")
+
+
 def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
     from .replay_capture import replay_journal_path, summarize_replay_journal
     from .stream_decode import stream_decode_journal_path
@@ -1159,7 +1162,7 @@ def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
     if not counts:
         print("replay journal: no attempts recorded yet")
     else:
-        attempts = sum(count for outcome, count in counts.items() if outcome != "requeued")
+        attempts = sum(count for outcome, count in counts.items() if outcome not in _NOT_ATTEMPTS)
         print(f"replay journal: {attempts} attempts")
         for outcome, count in sorted(counts.items()):
             print(f"  {outcome}: {count}")
@@ -1174,7 +1177,7 @@ def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
         print("stream-decode journal: no attempts recorded yet")
     else:
         stream_attempts = sum(
-            count for outcome, count in stream_counts.items() if outcome != "requeued"
+            count for outcome, count in stream_counts.items() if outcome not in _NOT_ATTEMPTS
         )
         print(f"stream-decode journal: {stream_attempts} attempts")
         for outcome, count in sorted(stream_counts.items()):
@@ -1251,6 +1254,140 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
             embedding_model=embedding_model,
             path=stream_decode_window_probe_path(store),
         ),
+    )
+    counts: dict[str, int] = {}
+    for result in results:
+        counts[result.outcome] = counts.get(result.outcome, 0) + 1
+    for outcome, count in sorted(counts.items()):
+        print(f"  {outcome}: {count}")
+    return 0
+
+
+def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
+    """#281: replay a ``replay-queue`` file on the dedicated Spotify account in
+    the replay browser's web-player tab, capturing each track by per-process
+    loopback on the per-app route (#275). Consent (scope ``replay-capture``)
+    and the account (``GET /me`` ``id`` against ``--account``) are checked
+    before anything plays; consent and the #280 guards are polled throughout.
+    Replay appends no listening events to ``history.jsonl``."""
+    from .replay_spotify import (
+        REPLAY_CAPTURE_SCOPE,
+        AccountMismatchError,
+        ConsentMissingError,
+        preflight,
+    )
+    from .store import ConsentFormatError
+
+    store = _open_store(args)
+    consent_hint = (
+        "replay consent not granted — run `music-intel automated-playback-consent "
+        f"--grant --grantor ... --scope {REPLAY_CAPTURE_SCOPE}` first"
+    )
+
+    def has_consent() -> bool:
+        return store.has_automated_playback_consent(REPLAY_CAPTURE_SCOPE)
+
+    try:
+        granted = has_consent()
+    except ConsentFormatError as exc:
+        print(f"error: {exc}")
+        return 2
+    if not granted:
+        print(consent_hint)
+        return 1
+
+    app_id = os.environ.get(_SPOTIFY_CLIENT_ID_ENV) or ""
+    if not app_id:
+        print(f"error: {_SPOTIFY_CLIENT_ID_ENV} not set")
+        return 2
+
+    from .backfill_playlist import fetch_current_user_id
+    from .spotify_user_auth import SpotifyUserAuth
+
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    if not auth.is_authorized():
+        print("not authorized — run `music-intel spotify-login` on the replay account first")
+        return 2
+    get_token = lambda: auth.access_token()  # noqa: E731
+
+    def fetch_account_id() -> str:
+        return fetch_current_user_id(access_token=get_token)
+
+    try:
+        preflight(account=args.account, fetch_account_id=fetch_account_id, has_consent=has_consent)
+    except ConsentMissingError:
+        print(consent_hint)
+        return 1
+    except AccountMismatchError as exc:
+        print(f"replay-capture-spotify: {exc} — nothing played")
+        return 4
+
+    from .replay_queue import read_replay_queue_file, replay_queue_path
+
+    queue_file = Path(args.queue_file) if args.queue_file else replay_queue_path(store)
+    if not queue_file.exists():
+        print(f"error: no queue file at {queue_file} — run `music-intel replay-queue` first")
+        return 2
+    queue = read_replay_queue_file(queue_file)
+    if not queue:
+        print("replay-capture-spotify: nothing to replay")
+        return 0
+
+    from .automated_playback import DeviceNotFoundError, SpotifyPlaybackClient
+
+    client = SpotifyPlaybackClient(access_token=get_token)
+    try:
+        client.resolve_device_id(args.device_name)
+    except DeviceNotFoundError:
+        print(f"replay-capture-spotify: device '{args.device_name}' not found on the account")
+        return 3
+
+    import psutil
+
+    from .replay_spotify import find_browser_root_pid
+
+    def parent_name(pid: int) -> str | None:
+        try:
+            return psutil.Process(pid).name()
+        except psutil.Error:
+            return None
+
+    if args.browser_pid is not None:
+        browser_pid = args.browser_pid
+    else:
+        try:
+            browser_pid = find_browser_root_pid(
+                args.browser_exe,
+                psutil.process_iter(["pid", "name", "ppid"]),
+                parent_name=parent_name,
+            )
+        except LookupError as exc:
+            print(f"replay-capture-spotify: {exc}")
+            return 3
+
+    from .capture import WasapiProcessLoopbackCapture
+    from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
+    from .replay_control import WindowsKeepAwake
+    from .replay_guards import WindowsToastNotifier, build_replay_guards
+    from .replay_spotify import SpotifyReplayDriver, run_spotify_replay
+
+    notifier = WindowsToastNotifier()
+    print(f"replay-capture-spotify: {len(queue)} tracks queued (browser pid {browser_pid})")
+    results = run_spotify_replay(
+        queue=queue,
+        account=args.account,
+        fetch_account_id=fetch_account_id,
+        has_consent=has_consent,
+        driver=SpotifyReplayDriver(client, device_name=args.device_name),
+        track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
+        guards=build_replay_guards(store, browser_app_id=args.browser_app_id, notifier=notifier),
+        capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
+        store=store,
+        embedding_model=DiscogsEffnetOnnxModel(),
+        classifier=MtgJamendoClassifier(),
+        resume=args.resume,
+        keep_awake=WindowsKeepAwake(),
+        notifier=notifier,
     )
     counts: dict[str, int] = {}
     for result in results:
@@ -1447,7 +1584,7 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
 
     store = _open_store(args)
     try:
-        has_consent = store.has_automated_playback_consent()
+        has_consent = store.has_automated_playback_consent(AUTOMATED_PLAYBACK_SCOPE)
     except ConsentFormatError as exc:
         print(f"error: {exc}")
         return 2
@@ -1545,7 +1682,7 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         # canonical_track_id(t), which would send an isrc/mbid value where
         # Spotify expects its own track id (#158 identity waterfall).
         track_duration_s=lambda t: playback_client.track_duration_s(f"spotify:{t.spotify_id}"),
-        has_consent=store.has_automated_playback_consent,
+        has_consent=lambda: store.has_automated_playback_consent(AUTOMATED_PLAYBACK_SCOPE),
         on_play=on_play,
         pause=playback_client.pause,
         sleep=time.sleep,
@@ -2060,6 +2197,62 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_replay_capture_youtube.set_defaults(func=_cmd_replay_capture_youtube)
 
+    p_replay_capture_spotify = sub.add_parser(
+        "replay-capture-spotify",
+        help="#281: replay a replay-queue file on the dedicated Spotify account in the "
+        "replay browser and capture each track by per-process loopback (per-app route)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--data-dir",
+        default=None,
+        help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--account",
+        required=True,
+        help="Spotify user id of the dedicated replay account; compared with GET /me "
+        "before the first play, and a mismatch plays nothing",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--device-name",
+        required=True,
+        help="exact Spotify device name of the replay browser's web-player tab, "
+        "e.g. 'Web Player (Chrome)'",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--queue-file",
+        dest="queue_file",
+        default=None,
+        help="replay-queue JSONL to play (default: <data root>/replay_queue.jsonl)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--browser-exe",
+        dest="browser_exe",
+        default="chrome.exe",
+        help="executable of the replay browser, whose root process is captured "
+        "(default: chrome.exe); must not be a browser the participant listens in",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--browser-pid",
+        dest="browser_pid",
+        type=int,
+        default=None,
+        help="root pid of the replay browser to capture, when several instances "
+        "of --browser-exe run (overrides the lookup)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--browser-app-id",
+        dest="browser_app_id",
+        default="Chrome",
+        help="SMTC app id of the replay browser, for the #280 guards (default: Chrome)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--resume",
+        action="store_true",
+        help="skip tracks the replay journal already settles (#277)",
+    )
+    p_replay_capture_spotify.set_defaults(func=_cmd_replay_capture_spotify)
+
     p_login = sub.add_parser(
         "spotify-login",
         help="authorize the backfill playlist's Spotify user-OAuth scopes (#127 AC1/AC5)",
@@ -2110,7 +2303,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_playback_consent.add_argument(
         "--scope",
-        default="automated-playback",
+        default=AUTOMATED_PLAYBACK_SCOPE,
         help="what the consent covers (#165 AC3, default: automated-playback)",
     )
     p_playback_consent.set_defaults(func=_cmd_automated_playback_consent)

@@ -99,8 +99,13 @@ onnx-bench = [
 # (native/wasapi_loopback_helper/) spawned as a subprocess -- comtypes never
 # receives the ActivateCompleted callback for AUDIOCLIENT_ACTIVATION_TYPE_
 # PROCESS_LOOPBACK (out-of-process RPC from audiosrv, decision b36dfd4b), so
-# no COM-interop Python dependency is needed here.
+# capture itself needs no COM-interop Python dependency. The replay guards
+# (#280, replay_guards.py) do: they read endpoint/session mute and session
+# peaks through plain synchronous Core Audio calls, via pycaw + comtypes.
 live-capture = [
+  # Core Audio mute and peak reads for the replay guards (replay_guards.py, #280).
+  "pycaw>=20240210; sys_platform == 'win32'",
+  "comtypes>=1.4; sys_platform == 'win32'",
   # Windows System Media Transport Controls, for now-playing detection (nowplaying.py).
   "winsdk>=1.0.0b10; sys_platform == 'win32'",
   # PID lookup to scope per-process loopback capture to the target streaming app.

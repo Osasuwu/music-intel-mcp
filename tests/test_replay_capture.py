@@ -26,6 +26,7 @@ from music_intel_mcp.replay_capture import (
 )
 from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import UserStore
+from music_intel_mcp.window_probe import window_probe_path
 
 
 def _tone_frame(n: int, *, sample_rate: int = 16000, channels: int = 1, amplitude: float = 0.1):
@@ -101,6 +102,7 @@ def test_run_replay_capture_bypasses_identity_resolution(tmp_path, monkeypatch) 
     store = UserStore(root=tmp_path)
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.05,
         capture=capture,
@@ -130,6 +132,7 @@ def test_run_replay_capture_writes_model_version_and_input_rms(tmp_path) -> None
     store = UserStore(root=tmp_path)
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.05,
         capture=capture,
@@ -158,6 +161,7 @@ def test_run_replay_capture_arms_before_play_and_anchors_window_on_signal(tmp_pa
     store = UserStore(root=tmp_path)
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=_track(),
         duration_s=0.1,
         capture=capture,
@@ -188,6 +192,7 @@ def test_run_replay_capture_window_length_is_capped_by_max_window_s(tmp_path) ->
     store = UserStore(root=tmp_path)
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=_track(),
         duration_s=1000.0,
         capture=capture,
@@ -204,6 +209,57 @@ def test_run_replay_capture_window_length_is_capped_by_max_window_s(tmp_path) ->
     assert driver.pause_calls == 1
 
 
+class _EndlessCapture:
+    """A live-like source: every read returns ``frame_samples`` of tone, as
+    WASAPI does, whose size need not divide the window. Raises after
+    ``max_reads`` so a capture loop that never ends fails instead of hanging."""
+
+    def __init__(self, frame_samples: int, *, max_reads: int = 50) -> None:
+        self.frame_samples = frame_samples
+        self.max_reads = max_reads
+        self.reads = 0
+
+    def start(self) -> None: ...
+
+    def read(self, duration_s: float) -> AudioFrame:
+        self.reads += 1
+        if self.reads > self.max_reads:
+            raise RuntimeError("capture loop never ended")
+        return _tone_frame(self.frame_samples)
+
+    def stop(self) -> None: ...
+
+
+def test_the_window_ends_when_frames_do_not_divide_it(tmp_path) -> None:
+    """A live run hung on its first track (2026-12-04): the ring buffer drops
+    a whole oldest frame once the window is exceeded, so its duration never
+    reached a window that the frame size does not divide. 700-sample frames
+    against a 1600-sample window: the third read covers it."""
+    capture = _EndlessCapture(700)
+    driver = _ScriptedDriver()
+    store = UserStore(root=tmp_path)
+
+    outcome = run_replay_capture(
+        capture_route="per_app_output",
+        track=_track(),
+        duration_s=0.1,
+        capture=capture,
+        driver=driver,
+        store=store,
+        embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
+        classifier=InMemoryClassifier(result=ClassifierResult(tags={"genre---electronic": 0.9})),
+        max_window_s=0.1,
+    )
+
+    assert outcome.outcome == "ok", outcome.reason
+    assert capture.reads == 3
+    assert driver.pause_calls == 1
+    # The read that crossed the window overshoots (2100 samples); the
+    # analysed buffer is the window itself.
+    probe = json.loads(window_probe_path(store).read_text(encoding="utf-8").splitlines()[0])
+    assert probe["long_window_s"] == 0.1
+
+
 def test_run_replay_capture_silent_produces_no_analysis_and_journals_reason(tmp_path) -> None:
     """AC3 (silent half): a capture that never rises above the RMS threshold
     produces no audio-analysis file and journals the "silent" outcome with a
@@ -216,6 +272,7 @@ def test_run_replay_capture_silent_produces_no_analysis_and_journals_reason(tmp_
     track = _track()
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.1,
         capture=capture,
@@ -248,6 +305,7 @@ def test_run_replay_capture_short_buffer_produces_no_analysis_and_journals_reaso
     track = _track()
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=1.0,
         capture=capture,
@@ -279,6 +337,7 @@ def test_process_replay_queue_requeues_silent_track_once(tmp_path) -> None:
     queue = [track]
 
     results = process_replay_queue(
+        capture_route="per_app_output",
         queue=queue,
         track_duration_s=lambda t: 0.1,
         capture=capture,
@@ -315,6 +374,7 @@ def test_run_replay_capture_sample_rate_mismatch_is_journaled_and_discarded(tmp_
     track = _track()
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.1,
         capture=capture,
@@ -347,6 +407,7 @@ def test_process_replay_queue_does_not_requeue_sample_rate_mismatch(tmp_path) ->
     queue = [track]
 
     results = process_replay_queue(
+        capture_route="per_app_output",
         queue=queue,
         track_duration_s=lambda t: 0.1,
         capture=capture,
@@ -363,10 +424,11 @@ def test_process_replay_queue_does_not_requeue_sample_rate_mismatch(tmp_path) ->
 
 
 def test_process_replay_queue_appends_window_to_ledger_per_data_root(tmp_path) -> None:
-    """#167 AC1: one call to the replay loop appends a single window
-    (start/end) to a ledger file keyed by the data root -- calling the loop
-    again (a fresh process, i.e. "restart") appends a second window rather
-    than overwriting the first, so windows survive restarts."""
+    """#167 AC1, per attempt since #276: a one-track run appends a single
+    window (start/end) to a ledger file keyed by the data root -- calling the
+    loop again (a fresh process, i.e. "restart") with another track appends a
+    second window rather than overwriting the first, so windows survive
+    restarts."""
     capture = _ScriptedCapture([_tone_frame(800), _tone_frame(800)])
     driver = _ScriptedDriver()
     store = UserStore(root=tmp_path)
@@ -374,6 +436,7 @@ def test_process_replay_queue_appends_window_to_ledger_per_data_root(tmp_path) -
     track = _track()
 
     process_replay_queue(
+        capture_route="per_app_output",
         queue=[track],
         track_duration_s=lambda t: 0.05,
         capture=capture,
@@ -395,7 +458,8 @@ def test_process_replay_queue_appends_window_to_ledger_per_data_root(tmp_path) -
     # second invocation ("restart") appends rather than overwrites
     capture2 = _ScriptedCapture([_tone_frame(800), _tone_frame(800)])
     process_replay_queue(
-        queue=[track],
+        capture_route="per_app_output",
+        queue=[TrackRef(mbid="M-2", name="Da Funk", artist="Daft Punk")],
         track_duration_s=lambda t: 0.05,
         capture=capture2,
         driver=_ScriptedDriver(),
@@ -421,6 +485,7 @@ def test_process_replay_queue_without_ledger_path_writes_no_ledger(tmp_path) -> 
     track = _track()
 
     process_replay_queue(
+        capture_route="per_app_output",
         queue=[track],
         track_duration_s=lambda t: 0.05,
         capture=capture,
@@ -445,6 +510,7 @@ def test_run_replay_capture_play_failure_is_journaled_as_play_failed(tmp_path) -
     track = _track()
 
     outcome = run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.1,
         capture=capture,
@@ -473,6 +539,7 @@ def test_summarize_replay_journal_counts_per_outcome(tmp_path) -> None:
 
     for _ in range(2):
         run_replay_capture(
+            capture_route="per_app_output",
             track=track,
             duration_s=0.05,
             capture=_ScriptedCapture([silent_frame] * 4),
@@ -486,6 +553,7 @@ def test_summarize_replay_journal_counts_per_outcome(tmp_path) -> None:
             poll_interval_s=0.01,
         )
     run_replay_capture(
+        capture_route="per_app_output",
         track=track,
         duration_s=0.05,
         capture=_ScriptedCapture([_tone_frame(800)]),

@@ -174,3 +174,33 @@ def test_stop_is_noop_for_already_exited_process() -> None:
     fake_proc = _FakeProc(b"", returncode=0)
     wl.stop(fake_proc)
     assert fake_proc.terminated is False
+
+
+def test_helper_spawns_without_a_console_window_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The collector runs under pythonw; a console child without
+    # CREATE_NO_WINDOW opens a foreground terminal on every track.
+    monkeypatch.setattr("music_intel_mcp._proc.sys.platform", "win32")
+    seen: dict = {}
+
+    def fake_popen(*args, **kwargs):
+        seen.update(kwargs)
+        return _FakeProc(_header(0))
+
+    monkeypatch.setattr(wl.subprocess, "Popen", fake_popen)
+    wl.activate_process_loopback(target_pid=1234, sample_rate=44100, channels=2)
+    assert seen["creationflags"] & 0x08000000
+
+
+def test_helper_spawn_flags_are_zero_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("music_intel_mcp._proc.sys.platform", "linux")
+    seen: dict = {}
+
+    def fake_popen(*args, **kwargs):
+        seen.update(kwargs)
+        return _FakeProc(_header(0))
+
+    monkeypatch.setattr(wl.subprocess, "Popen", fake_popen)
+    wl.activate_process_loopback(target_pid=1234, sample_rate=44100, channels=2)
+    assert seen["creationflags"] == 0

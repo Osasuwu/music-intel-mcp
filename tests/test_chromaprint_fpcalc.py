@@ -7,6 +7,7 @@ mimics its ``-json`` output shape.
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 
 import numpy as np
@@ -135,3 +136,25 @@ def test_compute_raw_fingerprint_raises_on_unparseable_output(monkeypatch):
 
     with pytest.raises(RuntimeError, match="unparseable"):
         compute_raw_fingerprint(_sine_pcm(), 44100)
+
+
+@pytest.mark.parametrize("fn", ["compute_fingerprint", "compute_raw_fingerprint"])
+def test_fpcalc_runs_without_a_console_window_on_windows(monkeypatch, fn):
+    # The collector runs under pythonw; a console child without
+    # CREATE_NO_WINDOW opens a foreground terminal on every track.
+    import music_intel_mcp.chromaprint_fpcalc as fp
+
+    monkeypatch.setattr("music_intel_mcp._proc.sys.platform", "win32")
+    monkeypatch.setattr(fp.shutil, "which", lambda _name: "fpcalc")
+    seen = {}
+
+    def fake_run(cmd, **kwargs):
+        seen.update(kwargs)
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout='{"duration": 12, "fingerprint": [1, 2]}', stderr=""
+        )
+
+    monkeypatch.setattr(fp.subprocess, "run", fake_run)
+    with contextlib.suppress(Exception):  # only the spawn flags matter here
+        getattr(fp, fn)(_sine_pcm(), 44100)
+    assert seen["creationflags"] & 0x08000000

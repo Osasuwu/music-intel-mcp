@@ -69,6 +69,10 @@ class RingBufferSink:
         return np.concatenate(list(self._frames), axis=0)
 
     @property
+    def total_samples(self) -> int:
+        return self._total_samples
+
+    @property
     def duration_s(self) -> float:
         return self._total_samples / self.sample_rate if self.sample_rate else 0.0
 

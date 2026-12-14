@@ -878,3 +878,33 @@ def test_analyze_excludes_agent_originated_plays_from_timbre_history():
 
     assert profile.generated_from.enrichment_diagnostics["timbre"]["outside_history"] == 1
     assert profile.generated_from.coverage_per_category["timbre"] == 1.0
+
+
+# #269 D21: analyze() judges timbre roots against the run's own validation
+# floors (method_params.validation), not the defaults. Each 3+3 cluster holds
+# half the clustered tracks: it clears the default root floor (0.5) and fails
+# a raised one.
+def test_analyze_judges_timbre_roots_against_the_runs_validation_floors():
+    events, records = _two_timbre_neighbourhoods()
+    raised = MethodParams(
+        validation=ValidationParams(
+            coverage_floors={"root": 0.6, "tendency": 0.3, "artifact_suspect": 0.0}
+        )
+    )
+
+    default = analyze(
+        events, user_id="u", generated_at=FIXED_NOW, timbre_source=TimbreSource(records=records)
+    )
+    strict = analyze(
+        events,
+        user_id="u",
+        generated_at=FIXED_NOW,
+        method_params=raised,
+        timbre_source=TimbreSource(records=records),
+    )
+
+    def passes(profile):
+        return [r.validation_scores.coverage_pass for r in profile.roots if r.category == "timbre"]
+
+    assert passes(default) == [True, True]
+    assert passes(strict) == [False, False]
