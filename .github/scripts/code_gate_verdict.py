@@ -633,7 +633,10 @@ def _inert(text, limit):
     cut = len(text) > limit
     if cut:
         text = text[: limit - 1] + "\u2026"
-    return _MD_PUNCT.sub(r"\\\1", text), cut
+    text = _MD_PUNCT.sub(r"\\\1", text)
+    # GitHub links @mentions and #refs after markdown is parsed, so an escape
+    # does not stop them; a word joiner after the sign does.
+    return text.replace("\\@", "\\@\u2060").replace("\\#", "\\#\u2060"), cut
 
 
 def _finding_line(finding):
@@ -653,7 +656,22 @@ def _attempt_header(run_id, attempt, url):
     return f"{where}, artifact `{EVIDENCE_ARTIFACT}-{attempt}`:"
 
 
+_UNLISTED = (
+    "What blocked could not be listed here: the review record has a shape this"
+    " summary does not render."
+)
+
+
 def verdict_summary(verdict, observation=None):
+    """The check-run summary; never raises. It is built before the check run is
+    written, so a raise would leave an earlier green standing for the SHA."""
+    try:
+        return _verdict_summary(verdict, observation)
+    except Exception:  # display only: the verdict is already decided
+        return f"{verdict.message}\n\n{_UNLISTED} {_FULL_LIST}"
+
+
+def _verdict_summary(verdict, observation=None):
     """The check-run summary: the verdict's message, and for `evidence-blocking`
     each finding's class, file and description, per attempt, within
     `MAX_SUMMARY_BYTES`; what is cut or left out is counted and the artifact named."""

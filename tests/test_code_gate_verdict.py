@@ -1754,7 +1754,7 @@ def test_reviewer_text_in_the_summary_is_inert():
         + "\n\n#### Blocking findings\n\n"
         + "Review run 1001, attempt 2, artifact `review-evidence-2`:\n"
         + "- `regression` · a\\.py \\[y\\]\\(z\\) — See \\[x\\]\\(http\\:\\/\\/evil\\.test\\)"
-        + " \\<img src\\=x\\> \\# \\`rm\\` \\*b\\* abc"
+        + " \\<img src\\=x\\> \\#\u2060 \\`rm\\` \\*b\\* abc"
     )
 
 
@@ -2162,3 +2162,26 @@ def test_head_files_are_written_inert_under_a_pr_suffix(tmp_path):
     gate.write_head_data(api, "o/r", files, str(tmp_path))
     assert (tmp_path / ".claude" / "settings.json.pr").read_bytes() == b"{}"
     assert not (tmp_path / ".claude" / "settings.json").exists()
+
+
+def test_inert_text_breaks_mentions_and_issue_refs():
+    """GitHub links @user and #N after markdown is parsed, escaped or not."""
+    assert gate._inert("ping @octocat about o/r#12", 100) == (
+        "ping \\@\u2060octocat about o\\/r\\#\u206012",
+        False,
+    )
+
+
+def test_a_summary_that_cannot_be_built_still_posts_the_verdict(monkeypatch):
+    """post_check builds the summary before it writes the check run: a raise there
+    would leave an earlier green standing for the SHA."""
+
+    def boom(*_):
+        raise TypeError("unrenderable")
+
+    monkeypatch.setattr(gate, "_verdict_summary", boom)
+    verdict = gate._verdict("evidence-blocking")
+    expected = f"{verdict.message}\n\n{gate._UNLISTED} {gate._FULL_LIST}"
+    assert gate.verdict_summary(verdict, None) == expected
+    _, _, (body,) = _post([], verdict)
+    assert body["output"]["summary"] == expected
