@@ -192,6 +192,7 @@ CAPTURE_ARTIFACTS = [
     "stream_decode_journal.jsonl",
     "window_probe.jsonl",
     "stream_decode_window_probe.jsonl",
+    "section_probe/offline/t1.npz",  # #312: the section probe's patch store
 ]
 
 
@@ -220,6 +221,7 @@ def test_empty_analysis_directories_are_not_capture_data(tmp_path):
     _write_profile(UserStore(root=root))
     (root / "audio_analysis").mkdir()
     (root / "fingerprints").mkdir()
+    (root / "section_probe").mkdir()
 
     rc = main(["purge", "--data-dir", str(root)])
 

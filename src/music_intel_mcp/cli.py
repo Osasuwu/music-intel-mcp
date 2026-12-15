@@ -1476,14 +1476,16 @@ valid plays below this means the participant's capture is not done (#263)."""
 
 def _capture_artifacts(store: UserStore) -> list[Path]:
     """Capture output a participant root may hold (#263 AC7): analyses and
-    fingerprints written before the pool existed, the capture journals, and the
-    window-probe journals. Only the ones present are returned."""
+    fingerprints written before the pool existed, the capture journals, the
+    window-probe journals and the section probe's directory (#312). Only the
+    ones present are returned."""
     from .live_pipeline import live_capture_journal_path
     from .replay_capture import replay_journal_path, replay_ledger_path
+    from .section_probe import section_probe_dir
     from .stream_decode import stream_decode_journal_path
     from .window_probe import stream_decode_window_probe_path, window_probe_path
 
-    dirs = [store.audio_analysis_dir, store.fingerprints_dir]
+    dirs = [store.audio_analysis_dir, store.fingerprints_dir, section_probe_dir(store)]
     files = [
         live_capture_journal_path(store),
         replay_journal_path(store),
