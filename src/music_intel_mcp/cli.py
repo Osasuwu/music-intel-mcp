@@ -1454,6 +1454,21 @@ def _cmd_migrate_audio_analysis_keys(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_backfill_window_fields(args: argparse.Namespace) -> int:
+    from .window_fields import backfill_window_fields
+
+    store = _open_store(args)
+    report = backfill_window_fields(store)
+    filled = sum(report.filled.values())
+    print(f"filled {filled}")
+    for source in sorted(report.filled):
+        print(f"  {source} {report.filled[source]}")
+    print(f"already set {report.already_set}")
+    if report.unreadable_journal_lines:
+        print(f"unreadable journal lines {report.unreadable_journal_lines} (skipped)")
+    return 0
+
+
 PURGE_TIMBRE_COVERAGE_FLOOR = 0.8
 """Pilot success criterion (decision ``30b40b80``, X = 80): timbre coverage of
 valid plays below this means the participant's capture is not done (#263)."""
@@ -2326,6 +2341,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
     )
     p_migrate_keys.set_defaults(func=_cmd_migrate_audio_analysis_keys)
+
+    p_backfill_window = sub.add_parser(
+        "backfill-window-fields",
+        help=(
+            "fill the window fields (start, length, gain mode, capture source) on "
+            "audio-analysis records written before them, root and pool (#313)"
+        ),
+    )
+    p_backfill_window.add_argument(
+        "--data-dir",
+        default=None,
+        help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data); its journals place the records",
+    )
+    p_backfill_window.set_defaults(func=_cmd_backfill_window_fields)
 
     p_near_dup = sub.add_parser(
         "near-dup",

@@ -311,10 +311,31 @@ def _timbre_stage(
         "candidates": selection.n_candidates,
         "stale_version": selection.n_stale_version,
         "outside_history": selection.n_outside_history,
+        "other_window": selection.n_other_window,
         "selected": len(selection.records),
     }
     generated_from.coverage_per_category["timbre"] = selection.coverage
     generated_from.enrichment_diagnostics["timbre"] = counts
+    if selection.other_window_groups and selection.window_group is not None:
+        # #313: records from another window are never clustered with these;
+        # say which window was clustered and what was left out.
+        outcome.quality_log.append(
+            QualityLogEntry(
+                candidate_id="timbre",
+                category="timbre",
+                failed_test="other_window",
+                details={
+                    "clustered_window": selection.window_group.as_fields(),
+                    "left_out": [
+                        {**group.as_fields(), "tracks": n}
+                        for group, n in sorted(
+                            selection.other_window_groups.items(),
+                            key=lambda item: item[0].sort_key(),
+                        )
+                    ],
+                },
+            )
+        )
     if not selection.records:
         outcome.quality_log.append(
             QualityLogEntry(
