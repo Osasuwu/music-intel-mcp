@@ -17,6 +17,9 @@ Pieces the ``replay-capture-spotify`` command wires together:
   to :func:`~music_intel_mcp.replay_capture.process_replay_queue` with the
   per-app capture route, the replay journal and the replay ledger. Replay
   writes no listening events: ``history.jsonl`` is organic listening only.
+  Given ``own_tracks``, every track the driver plays is noted there, so the
+  guards' SMTC yield tells the replay's own mirror from the participant
+  (#310).
 - :func:`find_browser_root_pid` -- the replay browser's root process, the
   target of per-process loopback capture (its child audio process is in the
   tree the capture includes).
@@ -40,6 +43,7 @@ from .replay_capture import (
     replay_ledger_path,
 )
 from .replay_control import ControlSignal
+from .replay_guards import OwnTrackRecordingDriver, ReplayOwnTracks
 from .shared_store import canonical_track_id
 
 logger = logging.getLogger(__name__)
@@ -164,6 +168,7 @@ def run_spotify_replay(
     driver: SpotifyReplayDriver,
     track_duration_s: Callable[[TrackRef], float],
     guards: Callable[[], ControlSignal] | None = None,
+    own_tracks: ReplayOwnTracks | None = None,
     **kwargs: Any,
 ) -> list[ReplayCaptureOutcome]:
     """Check consent, then the account, then replay ``queue`` (drained in
@@ -171,8 +176,11 @@ def run_spotify_replay(
 
     Raises :class:`ConsentMissingError` or :class:`AccountMismatchError`
     before anything plays. ``kwargs`` go to ``process_replay_queue`` (capture,
-    store, models, ``resume``, ``notifier``, ``keep_awake``, timings)."""
+    store, models, ``resume``, ``notifier``, ``keep_awake``, timings).
+    ``own_tracks`` gets every track the driver played (#310); pass the same
+    log to the guards."""
     preflight(account=account, fetch_account_id=fetch_account_id, has_consent=has_consent)
+    replay_driver = driver if own_tracks is None else OwnTrackRecordingDriver(driver, own_tracks)
 
     def duration(track: TrackRef) -> float:
         # Called outside the capture attempt, so a failure here would end the
@@ -207,7 +215,7 @@ def run_spotify_replay(
     return process_replay_queue(
         queue=queue,
         track_duration_s=duration,
-        driver=driver,
+        driver=replay_driver,
         store=store,
         journal_path=journal_path,
         account=account,
