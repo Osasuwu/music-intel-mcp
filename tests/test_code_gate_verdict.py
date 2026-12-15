@@ -1742,7 +1742,9 @@ def test_reviewer_text_in_the_summary_is_inert():
                 {
                     "class": "regression",
                     "file": "a.py\n[y](z)",
-                    "description": "See [x](http://evil.test) <img src=x>\n# `rm` *b* a\u202eb\x07c",
+                    "description": (
+                        "See [x](http://evil.test) <img src=x>\n# `rm` *b* a\u202eb\x07c"
+                    ),
                 }
             ],
         )
@@ -1757,13 +1759,20 @@ def test_reviewer_text_in_the_summary_is_inert():
 
 
 def test_a_long_description_or_path_is_cut_and_points_to_the_artifact():
-    obs = _blocking((1001, 1, None, [{"class": "regression", "file": "f" * 400, "description": "d" * 600}]))
+    obs = _blocking(
+        (1001, 1, None, [{"class": "regression", "file": "f" * 400, "description": "d" * 600}])
+    )
     assert gate.verdict_summary(BLOCKING, obs) == (
         BLOCKING.message
         + "\n\n#### Blocking findings\n\n"
         + "Review run 1001, attempt 1, artifact `review-evidence-1`:\n"
-        + "- `regression` · " + "f" * 299 + "… — " + "d" * 499 + "…\n\n"
-        + "Some findings above are cut short. " + POINTER
+        + "- `regression` · "
+        + "f" * 299
+        + "… — "
+        + "d" * 499
+        + "…\n\n"
+        + "Some findings above are cut short. "
+        + POINTER
     )
 
 
@@ -1793,7 +1802,9 @@ def test_a_summary_that_is_not_blocking_lists_no_findings():
 
 
 def test_post_check_posts_the_findings_in_the_check_summary():
-    obs = _blocking((1001, 1, None, [{"class": "regression", "file": "a.py", "description": "Why."}]))
+    obs = _blocking(
+        (1001, 1, None, [{"class": "regression", "file": "a.py", "description": "Why."}])
+    )
     _, _, (body,) = _post([], BLOCKING, obs)
     assert body["output"]["summary"] == (
         BLOCKING.message

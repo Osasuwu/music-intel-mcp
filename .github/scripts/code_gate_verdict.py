@@ -1277,8 +1277,7 @@ def cmd_verdict(_args):
     )
     color = "green" if verdict.green else "red"
     _summary(
-        f"### {CHECK_NAME}: {color} — `{verdict.code}`\n\n"
-        + verdict_summary(verdict, observation)
+        f"### {CHECK_NAME}: {color} — `{verdict.code}`\n\n" + verdict_summary(verdict, observation)
     )
     print(f"{CHECK_NAME} {how}: green={verdict.green} code={verdict.code}")
     if failure is not None:
