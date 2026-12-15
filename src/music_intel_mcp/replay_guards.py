@@ -41,7 +41,19 @@ every failing check and one for every change of a guard's result (so the
 first check, each failure and each recovery are on record, and a steady pass
 adds nothing). A failed audibility check also shows a local Windows
 notification, once per failure episode; a run stop shows one from
-:func:`process_replay_queue`.
+:func:`process_replay_queue`. A failing SMTC read is on record too (guard
+``smtc_read``): its first failure, a reminder every
+:data:`READ_FAILURE_JOURNAL_EVERY_S` while it lasts, and its recovery.
+
+**Bounded reads** (#311): every Windows read runs through a
+:class:`BoundedReader`, on a worker thread with a wait of at most
+:data:`GUARD_READ_TIMEOUT_S`. A read that does not return in time raises
+:class:`GuardReadTimeout`, which each guard handles like any other read error
+(the audibility check fails, the SMTC yield reads nobody listening). The
+blocked call cannot be cancelled, so it is left to finish on its thread; until
+it does, the reader is not called again and fails at once. The main thread
+waits in short slices, so Ctrl+C still reaches it. Without this an SMTC call
+into a frozen browser hung a live run for 8 hours.
 
 The Windows readers at the bottom are thin Core Audio / SMTC calls, checked
 against a live session; the logic above them is tested with fakes.
@@ -49,15 +61,17 @@ against a live session; the logic above them is tested with fakes.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
+import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Generic, Protocol, TypeVar
 from xml.sax.saxutils import escape
 
 from .models import TrackRef
@@ -67,11 +81,27 @@ from .store import UserStore
 
 logger = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 QUIET_RESUME_S = 30.0
 """Grill 2026-11-03 D2a: replay resumes after 30 s with nobody listening."""
 
 PEAK_RENDERING = 1e-3
 """A session peak above this counts as rendering audio. The phantom reads 0.0."""
+
+GUARD_READ_TIMEOUT_S = 2.0
+"""The longest a guard waits for one Windows read (#311). A healthy SMTC or
+Core Audio read returns in well under a second; the guards poll before every
+0.5 s capture read, so a longer wait would stall the capture itself."""
+
+READ_FAILURE_JOURNAL_EVERY_S = 60.0
+"""While SMTC reads keep failing, the journal gets a reminder line this often
+(#311): a run whose reads time out says so instead of sitting silent, without
+a line for every 0.5 s poll."""
+
+_WAIT_SLICE_S = 0.1
+"""The main thread waits for a read in slices this long, so Ctrl+C is not held
+up by one long native wait."""
 
 OWN_TRACKS_REMEMBERED = 2
 """How many of the replay's latest tracks count as its own mirror (#310): the
@@ -113,6 +143,90 @@ class GuardResult:
 
 def replay_guard_journal_path(store: UserStore) -> Path:
     return store.root / "replay_guard_journal.jsonl"
+
+
+class GuardReadTimeout(TimeoutError):
+    """A guard read did not return within its bound, or an earlier one is still
+    blocked (#311)."""
+
+
+def _detached(exc: BaseException) -> BaseException:
+    """``exc`` without the frames of the thread it was raised on."""
+    exc.__context__ = exc.__cause__ = None
+    return exc.with_traceback(None)
+
+
+class _Call:
+    def __init__(self, started: float) -> None:
+        self.started = started
+        self.done = threading.Event()
+        self.value: object = None
+        self.error: BaseException | None = None
+
+
+class BoundedReader(Generic[T]):
+    """Call ``read`` on a worker thread and wait at most ``timeout_s`` (#311).
+
+    ``thread_scope`` is entered on the worker around the call (COM
+    initialisation for the Windows readers). An error from ``read`` is caught
+    inside that scope, its traceback dropped there (so no frame keeps a COM
+    object of that thread alive past it), and raised again here. A call still
+    blocked from an earlier poll makes the next one raise at once, without
+    starting another thread; once it returns, reads go on as normal."""
+
+    def __init__(
+        self,
+        read: Callable[[], T],
+        *,
+        name: str,
+        timeout_s: float = GUARD_READ_TIMEOUT_S,
+        thread_scope: Callable[[], contextlib.AbstractContextManager[object]] = (
+            contextlib.nullcontext
+        ),
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._read = read
+        self._name = name
+        self._timeout_s = timeout_s
+        self._scope = thread_scope
+        self._clock = clock
+        self._blocked: _Call | None = None
+
+    def _work(self, call: _Call) -> None:
+        try:
+            with self._scope():
+                try:
+                    call.value = self._read()
+                except BaseException as exc:  # noqa: BLE001 -- handed to the caller
+                    call.error = _detached(exc)
+        except BaseException as exc:  # noqa: BLE001 -- the scope itself failed
+            if call.error is None:
+                call.error = _detached(exc)
+        finally:
+            call.done.set()
+
+    def __call__(self) -> T:
+        now = self._clock()
+        if self._blocked is not None:
+            if not self._blocked.done.is_set():
+                raise GuardReadTimeout(
+                    f"{self._name} read still blocked after {now - self._blocked.started:.0f} s"
+                )
+            self._blocked = None  # it came back late; its result is stale, read afresh
+        call = _Call(now)
+        threading.Thread(
+            target=self._work, args=(call,), name=f"guard-read-{self._name}", daemon=True
+        ).start()
+        deadline = now + self._timeout_s
+        while not call.done.wait(max(0.0, min(_WAIT_SLICE_S, deadline - self._clock()))):
+            if self._clock() >= deadline:
+                self._blocked = call
+                raise GuardReadTimeout(
+                    f"{self._name} read did not return within {self._timeout_s:g} s"
+                )
+        if call.error is not None:
+            raise call.error
+        return call.value  # type: ignore[return-value]
 
 
 class AudibilityCheck:
@@ -222,8 +336,9 @@ class SmtcYield:
         self._quiet_resume_s = quiet_resume_s
         self._clock = clock
         self._last_listening: float | None = None
-        self._read_failing = False
         self.listening_app: str | None = None
+        self.read_error: str | None = None
+        """The last poll's read failure, ``None`` when it read cleanly (#311)."""
 
     def _listening(self) -> str | None:
         try:
@@ -232,15 +347,16 @@ class SmtcYield:
                 for s in self._read_smtc()
                 if s.playing and _app_stem(s.app_id) != self._stem and not self._is_own(s)
             ]
-            if not playing:
-                return None
-            peaks = {k.lower(): v for k, v in self._read_peaks().items()}
+            if playing:
+                peaks = {k.lower(): v for k, v in self._read_peaks().items()}
         except Exception as exc:  # noqa: BLE001 -- a failed read must not stall the run
-            if not self._read_failing:  # log the change, not every poll
+            if self.read_error is None:  # log the change, not every poll
                 logger.warning("SMTC/peak read failed (%s); treated as nobody listening", exc)
-            self._read_failing = True
+            self.read_error = f"{type(exc).__name__}: {exc}"
             return None
-        self._read_failing = False
+        self.read_error = None
+        if not playing:
+            return None
         for app_id in playing:
             stem = _app_stem(app_id)
             if stem not in peaks or peaks[stem] > PEAK_RENDERING:
@@ -290,16 +406,44 @@ class ReplayGuards:
         self._notifier = notifier
         self._now = now
         self._last: dict[str, bool] = {}
+        self._read_failures = 0
+        self._read_failure_logged: datetime | None = None
 
-    def _record(self, guard: str, passed: bool, reason: str) -> None:
-        changed = self._last.get(guard) != passed
-        self._last[guard] = passed
-        if self._journal_path is None or (passed and not changed):
+    def _write(self, guard: str, passed: bool, reason: str) -> None:
+        if self._journal_path is None:
             return
         entry = {"ts": self._now().isoformat(), "guard": guard, "passed": passed, "reason": reason}
         self._journal_path.parent.mkdir(parents=True, exist_ok=True)
         with self._journal_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry) + "\n")
+
+    def _record(self, guard: str, passed: bool, reason: str) -> None:
+        changed = self._last.get(guard) != passed
+        self._last[guard] = passed
+        if passed and not changed:
+            return
+        self._write(guard, passed, reason)
+
+    def _record_smtc_read(self, error: str | None) -> None:
+        """The SMTC read on record (#311): first failure, a reminder every
+        :data:`READ_FAILURE_JOURNAL_EVERY_S` while it lasts, the recovery."""
+        if error is None:
+            if self._read_failures:
+                self._write("smtc_read", True, f"reads again after {self._read_failures} failed")
+            self._read_failures = 0
+            self._read_failure_logged = None
+            return
+        self._read_failures += 1
+        now = self._now()
+        last = self._read_failure_logged
+        if last is None or (now - last).total_seconds() >= READ_FAILURE_JOURNAL_EVERY_S:
+            self._read_failure_logged = now
+            self._write(
+                "smtc_read",
+                False,
+                f"{error}; {self._read_failures} failed read(s) in a row, "
+                "treated as nobody listening",
+            )
 
     def __call__(self) -> ControlSignal:
         was_passing = self._last.get("audibility", True)
@@ -313,6 +457,7 @@ class ReplayGuards:
             return "pause"
         pause = self._yield.should_pause()
         app = getattr(self._yield, "listening_app", None)
+        self._record_smtc_read(getattr(self._yield, "read_error", None))
         self._record(
             "smtc_yield", not pause, f"listening on {app}" if pause else "nobody listening"
         )
@@ -353,6 +498,21 @@ class WindowsToastNotifier:
 
 
 # --- Windows readers (Core Audio via pycaw/comtypes, SMTC via winsdk) -------
+
+
+@contextlib.contextmanager
+def com_thread_scope():  # pragma: no cover - Windows only
+    """COM for one guard-read worker thread (#311): multithreaded apartment,
+    so a WinRT completion (SMTC) needs no message pump on the thread, which
+    Core Audio is fine with too. The reader's own COM objects are gone by the
+    time the scope exits: :class:`BoundedReader` drops their frames inside it."""
+    import ctypes
+
+    ctypes.oledll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+    try:
+        yield
+    finally:
+        ctypes.windll.ole32.CoUninitialize()
 
 
 def _exe_stem(pid: int) -> str:  # pragma: no cover - Windows only
@@ -469,11 +629,22 @@ def build_replay_guards(
     own_tracks: ReplayOwnTracks | None = None,
 ) -> ReplayGuards:  # pragma: no cover - wires the Windows readers
     """The production guards for the replay browser named by its SMTC AUMID.
-    ``own_tracks`` is the log the replay's driver notes its tracks into (#310)."""
+    ``own_tracks`` is the log the replay's driver notes its tracks into (#310).
+    Every Windows read is bounded (#311), each on its own COM-initialised
+    worker thread."""
     stem = _app_stem(browser_app_id)
+
+    def bounded(read, name: str) -> BoundedReader:
+        return BoundedReader(read, name=name, thread_scope=com_thread_scope)
+
     return ReplayGuards(
-        AudibilityCheck(read_default_endpoint, browser_stem=stem),
-        SmtcYield(read_smtc_sessions, read_render_peaks, browser_stem=stem, own_tracks=own_tracks),
+        AudibilityCheck(bounded(read_default_endpoint, "default endpoint"), browser_stem=stem),
+        SmtcYield(
+            bounded(read_smtc_sessions, "SMTC"),
+            bounded(read_render_peaks, "render peaks"),
+            browser_stem=stem,
+            own_tracks=own_tracks,
+        ),
         journal_path=replay_guard_journal_path(store),
         notifier=notifier,
     )
