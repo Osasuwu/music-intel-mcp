@@ -11,14 +11,27 @@ non-overlapping hop-128 tiling, one row per patch, ~2 s each:
 
 - patches are grouped into **blocks** of 5 (~10 s) and blocks into
   **segments** of 2 (~20 s);
-- the statistic is the largest Euclidean distance between two segment means;
+- the test statistic is the **largest split-point difference** over the
+  blocks: max over cuts k of sqrt(k(n-k)/n) * ||mean(blocks before k) -
+  mean(blocks after k)||;
 - its null distribution permutes the *blocks* (not single patches) 2,000
   times: a block keeps the similarity of neighbouring patches that every
   track has, while a patch shuffle would break it and flag almost everything;
 - the per-track p-values are corrected with Benjamini–Hochberg across tracks
-  at q = 0.05, and a track is flagged only when it is significant *and* its
-  statistic exceeds the median 10-nearest-neighbour radius between tracks, so
-  its pieces differ as much as different tracks do.
+  at q = 0.05, and a track is flagged only when it is significant *and* the
+  largest Euclidean distance between two of its segment means exceeds the
+  median 10-nearest-neighbour radius between tracks, so its pieces differ as
+  much as different tracks do.
+
+Why the split-point statistic and not the largest segment-mean distance (the
+first definition, PR #321): under the block null the largest segment-mean
+distance does not detect a track made of two unrelated halves, the case #312's
+acceptance criterion names. In almost every random block order some segment is
+still pure first half and another pure second half, so the null reaches the
+observed distance almost always. A random reorder rarely keeps all of one half
+on one side of a cut, so the split-point statistic does. The segment-mean
+distance stays as the radius test: it is a distance between pieces of the
+track, which the split-point value, scaled by sqrt(k(n-k)/n), is not.
 
 Distances are Euclidean on raw vectors, the metric production HDBSCAN uses.
 """
@@ -83,20 +96,50 @@ def _max_segment_distance(block_means: np.ndarray) -> np.ndarray:
     return np.sqrt((diff**2).sum(axis=-1)).max(axis=(-2, -1))
 
 
+def _max_split_point_difference(block_means: np.ndarray) -> np.ndarray:
+    """Largest split-point difference, for a stack of block orderings:
+    max over cuts k = 1..n-1 of sqrt(k(n-k)/n) * ||mean(first k blocks) -
+    mean(last n-k blocks)||. ``block_means`` is ``(..., n_blocks, dims)``, the
+    result ``(...)``."""
+    n = block_means.shape[-2]
+    k = np.arange(1, n, dtype=np.float64)
+    prefix = np.cumsum(block_means, axis=-2)[..., :-1, :]
+    total = block_means.sum(axis=-2, keepdims=True)
+    before = prefix / k[:, None]
+    after = (total - prefix) / (n - k)[:, None]
+    weight = np.sqrt(k * (n - k) / n)
+    return (weight * np.sqrt(((before - after) ** 2).sum(axis=-1))).max(axis=-1)
+
+
 def heterogeneity_statistic(patches: np.ndarray) -> float | None:
     """The largest distance between two ~20 s segment means of one track, or
-    None when the patches make fewer than two segments."""
+    None when the patches make fewer than two segments. The radius test
+    compares it with the median kNN radius; the permutation test runs on
+    :func:`split_point_statistic`."""
     blocks = _block_means(patches)
     if blocks is None:
         return None
     return float(_max_segment_distance(blocks))
 
 
+def split_point_statistic(patches: np.ndarray) -> float | None:
+    """The largest split-point difference over one track's ~10 s blocks, or
+    None when the patches make fewer than two segments."""
+    blocks = _block_means(patches)
+    if blocks is None:
+        return None
+    return float(_max_split_point_difference(blocks))
+
+
 @dataclass(frozen=True)
 class BlockPermutationTest:
+    """``statistic`` is the split-point difference; ``segment_distance`` the
+    largest segment-mean distance, for the radius test."""
+
     statistic: float
     p_value: float
     null_p95: float
+    segment_distance: float
 
 
 def block_permutation_test(
@@ -105,7 +148,7 @@ def block_permutation_test(
     n_permutations: int = HETEROGENEITY_PERMUTATIONS,
     rng: np.random.Generator | None = None,
 ) -> BlockPermutationTest | None:
-    """The statistic against its block-permutation null.
+    """The split-point statistic against its block-permutation null.
 
     ``p_value`` is ``(1 + #{null >= observed}) / (1 + n_permutations)``, so it
     is never 0 and the observed ordering counts as one of the draws.
@@ -117,17 +160,21 @@ def block_permutation_test(
     if n_permutations < 1:
         raise ValueError("n_permutations must be at least 1")
     rng = rng if rng is not None else np.random.default_rng(0)
-    observed = float(_max_segment_distance(blocks))
+    observed = float(_max_split_point_difference(blocks))
     null = np.empty(n_permutations)
     for start in range(0, n_permutations, _PERMUTATION_BATCH):
         size = min(_PERMUTATION_BATCH, n_permutations - start)
         order = rng.permuted(np.tile(np.arange(blocks.shape[0]), (size, 1)), axis=1)
-        null[start : start + size] = _max_segment_distance(blocks[order])
-    exceed = int((null >= observed).sum())
+        null[start : start + size] = _max_split_point_difference(blocks[order])
+    # Float tolerance: a reorder that ties the observed value in exact
+    # arithmetic (the same blocks on each side of the cut, in another order)
+    # can come out an ulp below it from the summation order.
+    exceed = int((null >= observed * (1 - 1e-12)).sum())
     return BlockPermutationTest(
         statistic=observed,
         p_value=(1 + exceed) / (1 + n_permutations),
         null_p95=float(np.percentile(null, 95)),
+        segment_distance=float(_max_segment_distance(blocks)),
     )
 
 
@@ -162,11 +209,14 @@ def median_knn_radius(track_means: np.ndarray, *, k: int = HETEROGENEITY_KNN_K) 
 
 @dataclass(frozen=True)
 class HeterogeneityResult:
-    """One track's index. ``flagged`` is the verdict H3 and criterion 4 use."""
+    """One track's index. ``flagged`` is the verdict H3 and criterion 4 use.
+    ``statistic``, ``p_value`` and ``null_p95`` belong to the split-point
+    permutation test; ``segment_distance`` is what the radius test compares."""
 
     statistic: float
     p_value: float
     null_p95: float
+    segment_distance: float
     significant: bool
     exceeds_radius: bool
 
@@ -208,7 +258,8 @@ def heterogeneity_index(
             statistic=test.statistic,
             p_value=test.p_value,
             null_p95=test.null_p95,
+            segment_distance=test.segment_distance,
             significant=track_id in discoveries,
-            exceeds_radius=test.statistic > knn_radius,
+            exceeds_radius=test.segment_distance > knn_radius,
         )
     return results
