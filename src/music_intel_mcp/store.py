@@ -23,7 +23,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, get_args
 
 from .models import Library, ListenEvent, RootProfile
 
@@ -48,6 +48,123 @@ class AudioAnalysisRecord:
     model_version: str | None = None
     input_rms: float | None = None
     capture_route: str | None = None  # #276: root records written by replay only
+    # #313: which part of the track the embedding covers, and how it was made.
+    # See :class:`CaptureWindow`; all ``None`` on a record written before #313
+    # and not yet backfilled.
+    window_start_s: float | None = None
+    window_len_s: float | None = None
+    gain_mode: str | None = None
+    capture_source: str | None = None
+
+    @property
+    def window_group(self) -> WindowGroup:
+        """The key records must share to be clustered or compared together
+        (#313). A record with no source (written before #313, not yet
+        backfilled) falls in the ``unknown`` group."""
+        return WindowGroup(
+            capture_source=self.capture_source or "unknown",
+            gain_mode=self.gain_mode,
+            window_start_s=self.window_start_s,
+            window_len_s=self.window_len_s,
+        )
+
+
+CaptureSource = Literal["replay", "stream_decode", "live", "unknown"]
+"""Where an audio-analysis record's audio came from (#313). Not the per-user
+capture route (``capture_route``), which stays off pool records (``446d7d0a``):
+the source is a property of the window, the same for every participant.
+``unknown`` marks an old record the backfill could not place."""
+
+CAPTURE_SOURCES: tuple[str, ...] = get_args(CaptureSource)
+
+GAIN_WINDOW_RMS = "window_rms"
+"""The production gain mode: the embedded audio is scaled to a fixed RMS over
+the window itself (``inference._normalize_rms``, every capture leg)."""
+
+
+@dataclass(frozen=True)
+class WindowGroup:
+    """The window fields of a record, as one comparable key (#313)."""
+
+    capture_source: str
+    gain_mode: str | None
+    window_start_s: float | None
+    window_len_s: float | None
+
+    def sort_key(self) -> tuple[Any, ...]:
+        """A total order for reports and tie-breaks; a missing value sorts first."""
+
+        def part(value: Any) -> tuple[int, Any]:
+            return (0, 0) if value is None else (1, value)
+
+        return (
+            self.capture_source,
+            part(self.gain_mode),
+            part(self.window_start_s),
+            part(self.window_len_s),
+        )
+
+    def label(self) -> str:
+        """Short text for reports: ``replay window_rms 0-120s``."""
+        start = "?" if self.window_start_s is None else f"{self.window_start_s:g}"
+        span = f"{start}s-end" if self.window_len_s is None else f"{start}+{self.window_len_s:g}s"
+        if self.capture_source == "unknown" and self.gain_mode is None:
+            return "unknown"
+        return f"{self.capture_source} {self.gain_mode or '?'} {span}"
+
+    def as_fields(self) -> dict[str, Any]:
+        return {
+            "capture_source": self.capture_source,
+            "gain_mode": self.gain_mode,
+            "window_start_s": self.window_start_s,
+            "window_len_s": self.window_len_s,
+        }
+
+
+@dataclass(frozen=True)
+class CaptureWindow:
+    """What a capture writer knows about the audio it embedded (#313).
+
+    ``window_start_s`` is where the window starts, in seconds from the start of
+    the track; ``None`` when it is not known (live capture joins a track
+    wherever the listener is). ``window_len_s`` is the window the capture asked
+    for, in seconds; ``None`` means to the end of the track (stream decode
+    embeds the whole track). A track shorter than the window is embedded whole
+    and still carries the requested length, so every record of one capture
+    policy shares one group."""
+
+    capture_source: str
+    window_start_s: float | None
+    window_len_s: float | None
+    gain_mode: str | None = GAIN_WINDOW_RMS
+
+    def __post_init__(self) -> None:
+        if self.capture_source not in CAPTURE_SOURCES:
+            raise ValueError(f"unknown capture source {self.capture_source!r}")
+
+    def as_fields(self) -> dict[str, Any]:
+        return {
+            "window_start_s": self.window_start_s,
+            "window_len_s": self.window_len_s,
+            "gain_mode": self.gain_mode,
+            "capture_source": self.capture_source,
+        }
+
+
+WINDOW_FIELDS = ("window_start_s", "window_len_s", "gain_mode", "capture_source")
+
+
+def _window_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    def seconds(key: str) -> float | None:
+        value = payload.get(key)
+        return None if value is None else float(value)
+
+    return {
+        "window_start_s": seconds("window_start_s"),
+        "window_len_s": seconds("window_len_s"),
+        "gain_mode": payload.get("gain_mode"),
+        "capture_source": payload.get("capture_source"),
+    }
 
 
 DEFAULT_DATA_DIR = "data"
@@ -388,6 +505,7 @@ class UserStore:
         model_version: str | None = None,
         input_rms: float | None = None,
         capture_route: str | None = None,
+        window: CaptureWindow | None = None,
     ) -> Path:
         """Write one live-capture inference result under the LOCAL store only
         (#124 AC5). ``UserStore`` never talks to Supabase/SharedStore, so this
@@ -426,13 +544,20 @@ class UserStore:
         :data:`~music_intel_mcp.replay_capture.CaptureRoute`) goes on the root
         record only, and only when given. The pool branch ignores it -- pool
         records stay provenance-free (``446d7d0a``; #197 decides the pool
-        side), so it gains no key there, not even ``null``."""
+        side), so it gains no key there, not even ``null``.
+
+        #313: ``window`` (which part of the track was embedded, the gain mode
+        and the capture source) goes on BOTH the root and the pool record:
+        it describes the capture policy, not the participant. Omitted, the
+        record gets no window keys (pre-#313 shape)."""
         pool_path = self.pool_audio_analysis_path(track_id)
         if pool_path is not None:
             pool_path.parent.mkdir(parents=True, exist_ok=True)
             payload = self._audio_analysis_payload(
                 track_id, embedding, tags, model_version=model_version, input_rms=input_rms
             )
+            if window is not None:
+                payload.update(window.as_fields())
             return self._atomic_write(pool_path, payload)
 
         self.audio_analysis_dir.mkdir(parents=True, exist_ok=True)
@@ -449,6 +574,8 @@ class UserStore:
         payload["provenance"] = provenance_payload
         if capture_route is not None:
             payload["capture_route"] = capture_route
+        if window is not None:
+            payload.update(window.as_fields())
         return self._atomic_write(path, payload)
 
     @staticmethod
@@ -504,6 +631,7 @@ class UserStore:
                     model_version=payload.get("model_version"),
                     input_rms=payload.get("input_rms"),
                     capture_route=payload.get("capture_route"),
+                    **_window_fields(payload),
                 )
             )
         records.sort(key=lambda r: r.track_id)
@@ -529,6 +657,7 @@ class UserStore:
                     provenance=payload.get("provenance"),
                     model_version=payload.get("model_version"),
                     input_rms=payload.get("input_rms"),
+                    **_window_fields(payload),
                 )
             )
         records.sort(key=lambda r: r.track_id)

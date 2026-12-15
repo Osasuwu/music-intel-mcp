@@ -1336,10 +1336,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .replay_control import WindowsKeepAwake
-    from .replay_guards import WindowsToastNotifier, build_replay_guards
+    from .replay_guards import ReplayOwnTracks, WindowsToastNotifier, build_replay_guards
     from .replay_spotify import SpotifyReplayDriver, run_spotify_replay
 
     notifier = WindowsToastNotifier()
+    own_tracks = ReplayOwnTracks()  # one log: the driver notes, the SMTC yield reads (#310)
     print(f"replay-capture-spotify: {len(queue)} tracks queued (browser pid {browser_pid})")
     results = run_spotify_replay(
         queue=queue,
@@ -1347,8 +1348,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         fetch_account_id=fetch_account_id,
         has_consent=has_consent,
         driver=SpotifyReplayDriver(client, device_name=args.device_name),
+        own_tracks=own_tracks,
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
-        guards=build_replay_guards(store, browser_app_id=args.browser_app_id, notifier=notifier),
+        guards=build_replay_guards(
+            store, browser_app_id=args.browser_app_id, notifier=notifier, own_tracks=own_tracks
+        ),
         capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
         store=store,
         embedding_model=DiscogsEffnetOnnxModel(),
@@ -1447,6 +1451,21 @@ def _cmd_migrate_audio_analysis_keys(args: argparse.Namespace) -> int:
             )
         else:
             print(f"  conflict: {old_id} -> {new_id} (target already exists, left untouched)")
+    return 0
+
+
+def _cmd_backfill_window_fields(args: argparse.Namespace) -> int:
+    from .window_fields import backfill_window_fields
+
+    store = _open_store(args)
+    report = backfill_window_fields(store)
+    filled = sum(report.filled.values())
+    print(f"filled {filled}")
+    for source in sorted(report.filled):
+        print(f"  {source} {report.filled[source]}")
+    print(f"already set {report.already_set}")
+    if report.unreadable_journal_lines:
+        print(f"unreadable journal lines {report.unreadable_journal_lines} (skipped)")
     return 0
 
 
@@ -2324,6 +2343,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
     )
     p_migrate_keys.set_defaults(func=_cmd_migrate_audio_analysis_keys)
+
+    p_backfill_window = sub.add_parser(
+        "backfill-window-fields",
+        help=(
+            "fill the window fields (start, length, gain mode, capture source) on "
+            "audio-analysis records written before them, root and pool (#313)"
+        ),
+    )
+    p_backfill_window.add_argument(
+        "--data-dir",
+        default=None,
+        help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data); its journals place the records",
+    )
+    p_backfill_window.set_defaults(func=_cmd_backfill_window_fields)
 
     p_near_dup = sub.add_parser(
         "near-dup",

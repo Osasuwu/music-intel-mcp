@@ -840,6 +840,7 @@ def test_analyze_reports_timbre_coverage_in_generated_from():
         "candidates": 5,
         "stale_version": 0,
         "outside_history": 0,
+        "other_window": 0,
         "selected": 5,
     }
 

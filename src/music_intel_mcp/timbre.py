@@ -46,7 +46,7 @@ from .models import (
     ValidationScores,
 )
 from .shared_store import canonical_track_id
-from .store import AudioAnalysisRecord
+from .store import AudioAnalysisRecord, WindowGroup
 from .temporal import _is_valid
 
 DEFAULT_TOP_TAGS_COUNT = 5
@@ -191,12 +191,30 @@ class TimbreSelection:
     n_candidates: int
     n_stale_version: int
     n_outside_history: int
+    window_group: WindowGroup | None = None
+    """The one window group the records come from (#313); ``None`` when no
+    record is selected."""
+    other_window_groups: dict[WindowGroup, int] = field(default_factory=dict)
+    """Tracks left out because their records are from another window group,
+    counted per group (#313)."""
+
+    @property
+    def n_other_window(self) -> int:
+        return sum(self.other_window_groups.values())
 
 
 def select_timbre_records(events: Iterable[ListenEvent], source: TimbreSource) -> TimbreSelection:
     """#264 AC1/AC4: (root ∪ pool) ∩ this participant's history, at
     ``source.embedding_version`` only — never the whole pool, which would
     surface other participants' tracks in this profile.
+
+    #313: records from different windows (a full decoded track, the first
+    120 s of a replay, an unknown stretch of a live capture) embed different
+    audio, so they are never clustered together. Only one window group is
+    selected: the one that covers the most tracks (on a tie, the first in
+    :meth:`~music_intel_mcp.store.WindowGroup.sort_key` order). Tracks that have
+    records only in other groups are left out and counted per group in
+    ``other_window_groups``, for the caller to report.
 
     Only the first record per resolved track id is kept, so a track analysed
     twice is one point in the clustering, not two. ``coverage`` is the share of valid plays
@@ -206,7 +224,7 @@ def select_timbre_records(events: Iterable[ListenEvent], source: TimbreSource) -
     events = list(events)
     history_keys = {resolve(canonical_track_id(event.track)) for event in events}
 
-    selected: dict[str, AudioAnalysisRecord] = {}
+    by_group: dict[WindowGroup, dict[str, AudioAnalysisRecord]] = {}
     n_stale = 0
     n_outside = 0
     for record in source.records:
@@ -217,8 +235,19 @@ def select_timbre_records(events: Iterable[ListenEvent], source: TimbreSource) -
         if key not in history_keys:
             n_outside += 1
             continue
-        if key not in selected:
-            selected[key] = record
+        by_group.setdefault(record.window_group, {}).setdefault(key, record)
+
+    chosen: WindowGroup | None = None
+    if by_group:
+        chosen = min(by_group, key=lambda group: (-len(by_group[group]), group.sort_key()))
+    selected = by_group.get(chosen, {}) if chosen is not None else {}
+    other_groups: dict[WindowGroup, int] = {}
+    for group, tracks in by_group.items():
+        if group == chosen:
+            continue
+        left_out = sum(1 for key in tracks if key not in selected)
+        if left_out:
+            other_groups[group] = left_out
 
     valid_keys = [
         resolve(canonical_track_id(event.track)) for event in events if _is_valid(event.context)
@@ -232,6 +261,8 @@ def select_timbre_records(events: Iterable[ListenEvent], source: TimbreSource) -
         n_candidates=len(source.records),
         n_stale_version=n_stale,
         n_outside_history=n_outside,
+        window_group=chosen,
+        other_window_groups=other_groups,
     )
 
 

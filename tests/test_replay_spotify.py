@@ -24,6 +24,14 @@ from music_intel_mcp.capture import AudioFrame
 from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier, InMemoryEmbeddingModel
 from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_capture import replay_journal_path, replay_ledger_path
+from music_intel_mcp.replay_guards import (
+    QUIET_RESUME_S,
+    GuardResult,
+    ReplayGuards,
+    ReplayOwnTracks,
+    SmtcSessionView,
+    SmtcYield,
+)
 from music_intel_mcp.replay_spotify import (
     AccountMismatchError,
     ConsentMissingError,
@@ -33,6 +41,8 @@ from music_intel_mcp.replay_spotify import (
     run_spotify_replay,
 )
 from music_intel_mcp.store import UserStore
+
+PHANTOM = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
 
 
 def _tone(n: int = 800) -> np.ndarray:
@@ -298,6 +308,52 @@ def test_revoking_consent_mid_run_stops_it(tmp_path):
     assert [r.outcome for r in results] == ["ok"]
     stop = [e for e in _journal(store) if e["track_id"] == "__run__"]
     assert stop[0]["reason"] == "control_stop"
+
+
+def test_a_mirror_of_the_replays_own_track_does_not_make_the_run_yield(tmp_path):
+    # #310 live run: desktop Spotify on the replay account mirrors each track
+    # the browser plays as a PLAYING SMTC session with no audio session, and the
+    # run yielded to it on every track (89 cycles in a row) and never advanced.
+    store = UserStore(root=tmp_path)
+    client = _Client()
+    names = {"spotify:abc": "Song A", "spotify:def": "Song B"}
+    reads = SimpleNamespace(n=0)
+
+    def mirror() -> list[SmtcSessionView]:
+        reads.n += 1
+        if reads.n > 50:  # bound the run if the guard keeps yielding
+            return []
+        last = client.calls[-1] if client.calls else ("none",)
+        if last[0] != "play":
+            return []
+        return [SmtcSessionView(PHANTOM, True, title=names[last[1]], artist="A")]
+
+    clock = SimpleNamespace(t=0.0)
+
+    def tick() -> float:
+        clock.t += QUIET_RESUME_S + 1  # every quiet window passes at once
+        return clock.t
+
+    own = ReplayOwnTracks()
+    guards = ReplayGuards(
+        SimpleNamespace(run=lambda: GuardResult(True, "muted")),
+        SmtcYield(mirror, lambda: {}, browser_stem="chrome", own_tracks=own, clock=tick),
+        journal_path=None,
+    )
+
+    results, _ = _run(
+        store,
+        [_t("abc", "Song A"), _t("def", "Song B")],
+        client=client,
+        guards=guards,
+        own_tracks=own,
+    )
+
+    assert [(r.track_id, r.outcome) for r in results] == [
+        ("spotify:abc", "ok"),
+        ("spotify:def", "ok"),
+    ]
+    assert [e for e in _journal(store) if e["outcome"] == "requeued"] == []
 
 
 def test_a_404_track_is_requeued_as_play_failed_once(tmp_path):

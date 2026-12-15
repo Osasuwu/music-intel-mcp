@@ -42,7 +42,7 @@ from .live_pipeline import LiveCaptureOutcome
 from .models import TrackRef
 from .replay_capture import ReplayJournalEntry, append_replay_journal_entry
 from .shared_store import canonical_track_id
-from .store import UserStore
+from .store import CaptureWindow, UserStore
 
 
 class YtDlpNotInstalledError(RuntimeError):
@@ -240,6 +240,10 @@ def _journal_stream_decode(
     )
 
 
+STREAM_DECODE_WINDOW = CaptureWindow("stream_decode", window_start_s=0.0, window_len_s=None)
+"""#313: stream decode embeds the whole track, from its start to its end."""
+
+
 def run_stream_decode_capture(
     *,
     track_id: str,
@@ -297,6 +301,7 @@ def run_stream_decode_capture(
         tags=inference.tags,
         model_version=EMBEDDING_SPACE_VERSION,
         input_rms=inference.input_rms,
+        window=STREAM_DECODE_WINDOW,  # #313: the whole decoded track
     )
     if on_capture_analyzed is not None:
         # #201 AC1/AC2: passive observer of an accepted decode -- the

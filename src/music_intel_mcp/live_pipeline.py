@@ -49,7 +49,7 @@ from .replay_capture import (
     append_replay_journal_entry,
 )
 from .shared_store import canonical_track_id
-from .store import UserStore, load_aliases
+from .store import CaptureWindow, UserStore, load_aliases
 
 FingerprintFn = Callable[[np.ndarray, int], tuple[str, float]]
 RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
@@ -319,6 +319,9 @@ def run_live_capture_spike(
         provenance=provenance,
         model_version=EMBEDDING_SPACE_VERSION,
         input_rms=inference.input_rms,
+        # #313: live capture joins the track wherever the listener is, so the
+        # start of the window is not known; its length is the pass's window.
+        window=CaptureWindow("live", window_start_s=None, window_len_s=duration_s),
     )
 
     return LiveCaptureResult(identity=identity, inference=inference, analysis_path=analysis_path)
