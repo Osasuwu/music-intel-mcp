@@ -12,12 +12,15 @@ import json
 
 import pytest
 
+from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_guards import (
     QUIET_RESUME_S,
     AudibilityCheck,
     AudioSessionView,
     EndpointView,
+    OwnTrackRecordingDriver,
     ReplayGuards,
+    ReplayOwnTracks,
     SmtcSessionView,
     SmtcYield,
     replay_guard_journal_path,
@@ -213,6 +216,97 @@ def test_a_persistent_read_error_logs_once_not_every_poll(caplog):
         for _ in range(5):
             y.should_pause()
     assert len([r for r in caplog.records if "smtc down" in r.getMessage()]) == 1
+
+
+# --- the replay's own mirror (#310) -----------------------------------------
+
+PHANTOM = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"
+
+
+def _own(*tracks: tuple[str, str]) -> ReplayOwnTracks:
+    own = ReplayOwnTracks()
+    for name, artist in tracks:
+        own.note(TrackRef(spotify_id="x", name=name, artist=artist))
+    return own
+
+
+def _mirror_yield(title: str, peaks: dict[str, float], own: ReplayOwnTracks) -> SmtcYield:
+    session = SmtcSessionView(PHANTOM, True, title=title, artist="Artist")
+    return SmtcYield(
+        lambda: [session], lambda: peaks, browser_stem=BROWSER, own_tracks=own, clock=_Clock()
+    )
+
+
+@pytest.mark.parametrize(
+    "peaks",
+    [{}, {"spotify": 0.4}],
+    ids=["no audio session", "rendering session"],
+)
+def test_the_replays_own_track_mirrored_in_another_app_never_pauses(peaks):
+    # #310: desktop Spotify on the replay account mirrors the browser replay as
+    # a PLAYING session. With no Spotify.exe audio session the locked rule
+    # counted it as the participant, and the run yielded to itself every cycle.
+    assert not _mirror_yield("Song", peaks, _own(("Song", "Artist"))).should_pause()
+
+
+def test_a_different_track_in_the_mirroring_app_still_pauses():
+    assert _mirror_yield("Other Song", {}, _own(("Song", "Artist"))).should_pause()
+
+
+@pytest.mark.parametrize(
+    ("title", "artist", "own"),
+    [
+        ("  song ", "ARTIST", True),
+        ("Song", "Artist, Guest", True),  # SMTC lists every artist, the queue the first
+        ("Song", "Someone Else", False),
+        ("Song (Live)", "Artist", False),
+        ("", "Artist", False),
+        ("Song", "", False),
+    ],
+)
+def test_a_session_is_the_replays_own_when_title_and_artist_match(title, artist, own):
+    assert _own(("Song", "Artist")).matches(title, artist) is own
+
+
+def test_the_artist_match_holds_the_other_way_round_too():
+    # The queue may carry every artist where SMTC shows the first.
+    assert _own(("Song", "Artist, Guest")).matches("Song", "Artist")
+
+
+def test_the_previous_replay_track_still_counts_but_not_the_one_before():
+    # A mirror can report PLAYING a poll before its title moves on.
+    own = _own(("One", "A"), ("Two", "A"), ("Three", "A"))
+    assert own.matches("Two", "A")
+    assert own.matches("Three", "A")
+    assert not own.matches("One", "A")
+
+
+class _Inner:
+    def __init__(self, *, refuse: bool = False) -> None:
+        self.refuse = refuse
+        self.calls: list[str] = []
+
+    def play(self, track: TrackRef) -> None:
+        if self.refuse:
+            raise RuntimeError("refused")
+        self.calls.append(f"play {track.name}")
+
+    def pause(self) -> None:
+        self.calls.append("pause")
+
+
+def test_the_recording_driver_notes_a_track_only_once_its_play_is_accepted():
+    own = ReplayOwnTracks()
+    inner = _Inner(refuse=True)
+    driver = OwnTrackRecordingDriver(inner, own)
+    with pytest.raises(RuntimeError, match="refused"):
+        driver.play(TrackRef(spotify_id="x", name="Song", artist="A"))
+    assert not own.matches("Song", "A")
+    inner.refuse = False
+    driver.play(TrackRef(spotify_id="x", name="Song", artist="A"))
+    driver.pause()
+    assert own.matches("Song", "A")
+    assert inner.calls == ["play Song", "pause"]
 
 
 # --- the control source -----------------------------------------------------
