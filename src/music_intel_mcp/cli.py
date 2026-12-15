@@ -1336,10 +1336,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .replay_control import WindowsKeepAwake
-    from .replay_guards import WindowsToastNotifier, build_replay_guards
+    from .replay_guards import ReplayOwnTracks, WindowsToastNotifier, build_replay_guards
     from .replay_spotify import SpotifyReplayDriver, run_spotify_replay
 
     notifier = WindowsToastNotifier()
+    own_tracks = ReplayOwnTracks()  # one log: the driver notes, the SMTC yield reads (#310)
     print(f"replay-capture-spotify: {len(queue)} tracks queued (browser pid {browser_pid})")
     results = run_spotify_replay(
         queue=queue,
@@ -1347,8 +1348,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         fetch_account_id=fetch_account_id,
         has_consent=has_consent,
         driver=SpotifyReplayDriver(client, device_name=args.device_name),
+        own_tracks=own_tracks,
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
-        guards=build_replay_guards(store, browser_app_id=args.browser_app_id, notifier=notifier),
+        guards=build_replay_guards(
+            store, browser_app_id=args.browser_app_id, notifier=notifier, own_tracks=own_tracks
+        ),
         capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
         store=store,
         embedding_model=DiscogsEffnetOnnxModel(),
