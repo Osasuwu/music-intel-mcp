@@ -256,7 +256,20 @@ class SpotifyReplayDriver:
             raise TrackSkipped(reason) from exc
 
     def pause(self) -> None:
-        self._client.pause()
+        """Pause the replay's own device, and only when a fresh state read
+        shows it playing (#325). The account is shared with the owner: an
+        unaddressed pause, or one sent on a stale read, would stop the
+        owner's playback on whatever device he moved to. A failed read sends
+        nothing."""
+        ours = self._client.device_id
+        try:
+            state = self._client.playback_state()
+        except Exception as exc:
+            logger.warning("pause skipped, playback state unreadable: %s", type(exc).__name__)
+            return
+        if ours is None or not state.is_playing or state.device_id != ours:
+            return
+        self._client.pause(device_id=ours)
 
 
 def consent_gated(

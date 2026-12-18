@@ -277,10 +277,44 @@ def test_a_403_does_not_re_resolve_the_device():
     assert not any(c[0] == "resolve" for c in client.calls)
 
 
-def test_driver_pause_pauses_the_player():
+def test_driver_pause_is_addressed_to_the_replay_device():
     client = _Client()
+    client.live = PlaybackState(
+        is_playing=True, device_id="dev-1", track_uris=frozenset({"spotify:track:abc"})
+    )
     _driver(client).pause()
-    assert client.calls == [("pause", None)]
+    assert client.calls == [("state?",), ("pause", "dev-1")]
+    assert client.live.is_playing is False
+
+
+def test_driver_pause_leaves_the_owner_playing_on_another_device():
+    # The owner took the account to the phone: a pause now, addressed or not,
+    # would be the owner's song stopping (#325).
+    client = _Client()
+    client.other = _phone()
+    _driver(client).pause()
+    assert [c for c in client.calls if c[0] == "pause"] == []
+    assert client.violations == []
+
+
+def test_driver_pause_sends_nothing_when_the_replay_device_is_already_quiet():
+    client = _Client()
+    client.live = PlaybackState(
+        is_playing=False, device_id="dev-1", track_uris=frozenset({"spotify:track:abc"})
+    )
+    _driver(client).pause()
+    assert [c for c in client.calls if c[0] == "pause"] == []
+
+
+def test_driver_pause_sends_nothing_when_the_account_is_unreadable():
+    # Fail closed: not knowing who plays, the driver touches nothing.
+    client = _Client()
+    client.live = PlaybackState(
+        is_playing=True, device_id="dev-1", track_uris=frozenset({"spotify:track:abc"})
+    )
+    client.state_error = RuntimeError("token refresh failed")
+    _driver(client).pause()
+    assert [c for c in client.calls if c[0] == "pause"] == []
 
 
 # --- the consent gate ---------------------------------------------------- #
