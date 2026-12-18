@@ -19,6 +19,7 @@ from music_intel_mcp.capture import AudioFrame
 from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier, InMemoryEmbeddingModel
 from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_capture import (
+    PlayYielded,
     journal_handled_track_ids,
     process_replay_queue,
     replay_journal_path,
@@ -96,8 +97,10 @@ class _Capture:
 
 class _Driver:
     """Track name prefix picks the behaviour: ``busy`` -> TrackSkipped,
-    ``boom`` -> RuntimeError from play, otherwise sets the capture mode named
-    by the prefix (``loud``/``quiet``/``short``/``rate``/``read_error``)."""
+    ``boom`` -> RuntimeError from play, ``yield`` -> PlayYielded on the
+    track's first play and a loud capture after, otherwise sets the capture
+    mode named by the prefix (``loud``/``quiet``/``short``/``rate``/
+    ``read_error``)."""
 
     def __init__(self, capture: _Capture, *, pause_error: bool = False) -> None:
         self.capture = capture
@@ -106,12 +109,17 @@ class _Driver:
         self.pauses = 0
 
     def play(self, track: TrackRef) -> None:
+        first = track.name not in self.played
         self.played.append(track.name)
         kind = track.name.split("-")[0]
         if kind == "busy":
             raise TrackSkipped("device busy")
         if kind == "boom":
             raise RuntimeError("player crashed")
+        if kind == "yield":
+            if first:
+                raise PlayYielded("account_busy")
+            kind = "loud"
         self.capture.mode = kind
 
     def pause(self) -> None:
@@ -383,6 +391,26 @@ def test_short_captures_count_as_non_silent_failures(tmp_path):
 
     assert [r.outcome for r in results] == ["short"] * 3
     assert _stop_line(store)["reason"] == "failure_streak"
+
+
+def test_a_play_that_yields_is_requeued_free_and_never_counts_as_a_failure(tmp_path):
+    """#325: the account busy with someone else's playback is a yield, not a
+    failure. More yields in a row than the failure limit leave the run going,
+    each is requeued without spending the track's requeue, and nothing is
+    paused for a play that never started (the pause would hit the owner)."""
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    queue = [_t("yield", i) for i in range(FAILURE_STREAK_LIMIT + 1)]
+
+    results = _run(store, queue, capture=capture, driver=driver, requeue_limit=0)
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "account_busy")] * 4 + [
+        ("ok", None)
+    ] * 4
+    assert [e["reason"] for e in _journal(store) if e["outcome"] == "requeued"] == ["yielded"] * 4
+    assert driver.pauses == 4  # the four ok captures; none for the yielded plays
+    assert _stop_line(store)["reason"] == "queue_empty"
 
 
 def test_an_ok_resets_the_failure_streak(tmp_path):

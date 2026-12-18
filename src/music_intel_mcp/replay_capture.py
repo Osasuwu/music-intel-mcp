@@ -139,6 +139,13 @@ RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
 :func:`~music_intel_mcp.chromaprint_fpcalc.compute_raw_fingerprint`."""
 
 
+class PlayYielded(Exception):
+    """Raised by a driver's ``play`` when the track was not played because
+    someone else is using the playback account (#325). The message is the
+    reason. Unlike :class:`~music_intel_mcp.automated_playback.TrackSkipped`
+    it is no failure of the track."""
+
+
 @runtime_checkable
 class ReplayDriver(Protocol):
     """The seam the replay loop drives playback through. Deliberately
@@ -460,6 +467,11 @@ def run_replay_capture(
         except TrackSkipped as exc:
             playing = False
             return _finish("play_failed", reason=str(exc) or "play failed")
+        except PlayYielded as exc:
+            # Nothing of ours plays, so nothing is paused: a pause now would
+            # land on whoever holds the account (#325).
+            playing = False
+            return _finish("yielded", reason=str(exc) or _YIELD_REASON)
 
         waited = 0.0
         while waited < max_silence_wait_s:

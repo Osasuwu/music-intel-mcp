@@ -28,14 +28,21 @@ Pieces the ``replay-capture-spotify`` command wires together:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .automated_playback import DeviceNotFoundError, SpotifyPlayRejected, TrackSkipped
+from .automated_playback import (
+    DeviceNotFoundError,
+    PlaybackState,
+    SpotifyPlayRejected,
+    TrackSkipped,
+)
 from .models import TrackRef
 from .replay_capture import (
     DEFAULT_REPLAY_WINDOW_S,
+    PlayYielded,
     ReplayCaptureOutcome,
     _journal,
     process_replay_queue,
@@ -43,8 +50,8 @@ from .replay_capture import (
     replay_ledger_path,
 )
 from .replay_control import ControlSignal
-from .replay_guards import OwnTrackRecordingDriver, ReplayOwnTracks
-from .shared_store import canonical_track_id
+from .replay_guards import QUIET_RESUME_S, OwnTrackRecordingDriver, ReplayOwnTracks
+from .shared_store import canonical_track_id, spotify_track_uri
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +75,30 @@ class AccountMismatchError(RuntimeError):
 
 
 MISSING_SPOTIFY_ID = "missing_spotify_id"
-_RETRYABLE_PREFIXES = ("http_404", "account_busy")
+_RETRYABLE_PREFIXES = ("http_404",)
+
+ACCOUNT_POLL_S = 30.0
+"""How often the run control reads the account's playback state (#325): a
+slower poll than the guards', as each read is a Web API call."""
+
+ACCOUNT_BUSY = "account_busy"
+"""Yield reason: the account plays on a device that is not the replay's, or
+on the replay's device while the run is paused for the owner."""
+
+ACCOUNT_UNREADABLE = "account_state_unreadable"
+"""Yield reason: the playback state could not be read. Not knowing who plays
+is treated as someone playing (grill #325, S1)."""
+
+TAKEOVER = "takeover"
+"""Yield reason prefix: the replay's own device plays something replay did
+not ask for, so someone took it over."""
 
 
 def is_retryable_play_failure(reason: str | None) -> bool:
     """A refused play worth one more try: a 404 from a stale device (the
-    driver has re-resolved it) or a busy account. A 403, a missing id or any
-    other refusal will fail the same way again."""
+    driver has re-resolved it). A 403, a missing id or any other refusal will
+    fail the same way again. A busy account is no refusal: the driver yields
+    (:class:`~music_intel_mcp.replay_capture.PlayYielded`)."""
     return reason is not None and reason.startswith(_RETRYABLE_PREFIXES)
 
 
@@ -84,32 +108,140 @@ class PlaybackClient(Protocol):
     @property
     def device_id(self) -> str | None: ...
 
-    def account_is_busy(self, *, ignore_device_id: str | None = None) -> bool: ...
+    def playback_state(self) -> PlaybackState: ...
 
     def play(self, track_id: str) -> None: ...
 
-    def pause(self) -> None: ...
+    def pause(self, *, device_id: str | None = None) -> None: ...
 
     def resolve_device_id(self, device_name: str) -> str: ...
 
 
+class AccountYield:
+    """Whether someone other than the replay is using the playback account
+    (#325): the run shares the owner's Spotify account, and the owner's own
+    listening always wins.
+
+    :meth:`refresh` reads the playback state and sets :attr:`reason` (None
+    when the account is quiet): playing on another device or with no device
+    is :data:`ACCOUNT_BUSY`, an unreadable state :data:`ACCOUNT_UNREADABLE`,
+    and the replay's own device playing a uri outside the one replay last
+    asked for (:meth:`expect`) :data:`TAKEOVER`. The replay's device still on
+    that last track is the replay's own lag, not someone else.
+
+    Called, it is a run-control source: it reads at most every ``poll_s``,
+    answers ``pause`` once a reason appears, and stays paused until the
+    account has read quiet for ``quiet_resume_s`` -- while paused, the
+    replay's own device playing anything is the owner's (they picked the web
+    player), so it reads busy."""
+
+    def __init__(
+        self,
+        read_state: Callable[[], PlaybackState],
+        *,
+        device_id: Callable[[], str | None],
+        quiet_resume_s: float = QUIET_RESUME_S,
+        poll_s: float = ACCOUNT_POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._read_state = read_state
+        self._device_id = device_id
+        self._quiet_resume_s = quiet_resume_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._expected: frozenset[str] = frozenset()
+        self._paused = False
+        self._last_read: float | None = None
+        self._quiet_since: float | None = None
+        self.reason: str | None = None
+
+    def expect(self, uris: Iterable[str]) -> None:
+        """The uris the replay's device is about to play."""
+        self._expected = frozenset(uris)
+
+    def refresh(self) -> PlaybackState | None:
+        """Read the state now; None when it could not be read."""
+        now = self._clock()
+        self._last_read = now
+        try:
+            state = self._read_state()
+        except Exception as exc:
+            logger.warning("playback state unreadable: %s: %s", type(exc).__name__, exc)
+            self.reason = ACCOUNT_UNREADABLE
+            self._quiet_since = None
+            return None
+        self.reason = self._classify(state)
+        if self.reason is not None:
+            self._quiet_since = None
+        elif self._quiet_since is None:
+            self._quiet_since = now
+        return state
+
+    def _classify(self, state: PlaybackState) -> str | None:
+        if not state.is_playing:
+            return None
+        ours = self._device_id()
+        if state.device_id is None or state.device_id != ours or self._paused:
+            return ACCOUNT_BUSY
+        if self._expected and state.track_uris.isdisjoint(self._expected):
+            return TAKEOVER
+        return None
+
+    def __call__(self) -> ControlSignal:
+        now = self._clock()
+        if self._last_read is None or now - self._last_read >= self._poll_s:
+            self.refresh()
+        if not self._paused:
+            if self.reason is None:
+                return "continue"
+            self._paused = True
+            return "pause"
+        if (
+            self.reason is None
+            and self._quiet_since is not None
+            and now - self._quiet_since >= self._quiet_resume_s
+        ):
+            self._paused = False
+            return "continue"
+        return "pause"
+
+
 class SpotifyReplayDriver:
     """``ReplayDriver`` over the Spotify player, bound to one named device
-    (the web-player tab in the replay browser, decision ``12681cbc``)."""
+    (the web-player tab in the replay browser, decision ``12681cbc``).
+    :attr:`account` is its :class:`AccountYield`: a play is refused with
+    :class:`~music_intel_mcp.replay_capture.PlayYielded` while someone else
+    uses the account."""
 
-    def __init__(self, client: PlaybackClient, *, device_name: str) -> None:
+    def __init__(
+        self,
+        client: PlaybackClient,
+        *,
+        device_name: str,
+        quiet_resume_s: float = QUIET_RESUME_S,
+        account_poll_s: float = ACCOUNT_POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._client = client
         self._device_name = device_name
+        self.account = AccountYield(
+            client.playback_state,
+            device_id=lambda: client.device_id,
+            quiet_resume_s=quiet_resume_s,
+            poll_s=account_poll_s,
+            clock=clock,
+        )
 
     def play(self, track: TrackRef) -> None:
         if track.spotify_id is None:
             raise TrackSkipped(MISSING_SPOTIFY_ID)
-        # Our own device still playing (a lagging or failed pause of the last
-        # track) is not someone else using the account.
-        if self._client.account_is_busy(ignore_device_id=self._client.device_id):
-            raise TrackSkipped("account_busy")
+        self.account.refresh()
+        if self.account.reason is not None:
+            raise PlayYielded(self.account.reason)
+        uri = f"spotify:{track.spotify_id}"
+        self.account.expect({spotify_track_uri(uri)})
         try:
-            self._client.play(f"spotify:{track.spotify_id}")
+            self._client.play(uri)
         except SpotifyPlayRejected as exc:
             reason = f"http_{exc.status_code}"
             if exc.status_code == 404:
