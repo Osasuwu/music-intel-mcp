@@ -143,6 +143,17 @@ def build_automated_play_event(track: TrackRef, *, played_at: datetime) -> Liste
     return ListenEvent(track=track, played_at=played_at, source=AUTOMATED_PLAYBACK_SOURCE)
 
 
+@dataclass(frozen=True)
+class PlaybackState:
+    """The account's playback at one read of ``GET /me/player`` (#325):
+    whether it plays, on which Connect device, and the uris the playing item
+    answers to (its own and, when Spotify relinked it, the one requested)."""
+
+    is_playing: bool
+    device_id: str | None
+    track_uris: frozenset[str]
+
+
 class SpotifyPlaybackClient:
     """Thin wrapper over the Player Playback Control half of the Spotify Web
     API (``user-modify-playback-state`` / ``user-read-playback-state`` -- see
@@ -227,11 +238,44 @@ class SpotifyPlaybackClient:
             raise SpotifyPlayRejected(resp.status_code)
         resp.raise_for_status()
 
-    def pause(self) -> None:
+    def pause(self, *, device_id: str | None = None) -> None:
+        """Pause the account's active device, or, given ``device_id``, address
+        the pause to that device (#325): on an account the user listens on too,
+        an unaddressed pause stops whatever the user is playing."""
         import httpx
 
-        resp = httpx.put(SPOTIFY_PLAYER_PAUSE_URL, headers=self._headers(), timeout=self._timeout)
+        params = {"device_id": device_id} if device_id is not None else None
+        resp = httpx.put(
+            SPOTIFY_PLAYER_PAUSE_URL, headers=self._headers(), params=params, timeout=self._timeout
+        )
         resp.raise_for_status()
+
+    def playback_state(self) -> PlaybackState:
+        """What the account is playing, from ``GET /me/player`` (#325).
+
+        ``market=from_token`` makes Spotify report track relinking: a play of
+        track A may sound as its regional twin B, reported as ``item`` B with
+        ``linked_from`` A, and both uris are kept so A still reads as A. A
+        quiet account (204, empty body) is not playing on any device."""
+        import httpx
+
+        resp = httpx.get(
+            SPOTIFY_PLAYER_URL,
+            headers=self._headers(),
+            params={"market": "from_token"},
+            timeout=self._timeout,
+        )
+        resp.raise_for_status()
+        if resp.status_code == 204 or not resp.content:
+            return PlaybackState(is_playing=False, device_id=None, track_uris=frozenset())
+        state = resp.json()
+        item = state.get("item") or {}
+        uris = {item.get("uri"), (item.get("linked_from") or {}).get("uri")}
+        return PlaybackState(
+            is_playing=bool(state.get("is_playing", False)),
+            device_id=(state.get("device") or {}).get("id"),
+            track_uris=frozenset(u for u in uris if u),
+        )
 
     def track_duration_s(self, track_id: str) -> float:
         """The track's runtime in seconds, from Spotify's ``duration_ms`` --
