@@ -109,3 +109,55 @@ def test_an_empty_queue_file_plays_nothing(tmp_path, monkeypatch, capsys):
     assert rc == 0
     assert "nothing to replay" in capsys.readouterr().out
     assert not play.called
+
+
+def test_chrome_web_player_is_the_device_looked_up_when_none_is_named(
+    tmp_path, monkeypatch, capsys
+):
+    """#325: the device name defaults from the browser exe, so the account's
+    device list is searched for Chrome's web player."""
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+    argv = ["replay-capture-spotify", "--data-dir", str(tmp_path), "--account", "replay-bot"]
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        devices = router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(200, json={"devices": [{"id": "d1", "name": "PC"}]})
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main(argv)
+
+    assert rc == 3
+    assert "device 'Web Player (Chrome)' not found" in capsys.readouterr().out
+    assert devices.called
+    assert not play.called
+
+
+def test_a_browser_without_a_known_device_name_needs_one(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+    argv = [
+        "replay-capture-spotify",
+        "--data-dir",
+        str(tmp_path),
+        "--account",
+        "replay-bot",
+        "--browser-exe",
+        "firefox.exe",
+    ]
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        devices = router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(200, json={"devices": []})
+        )
+        rc = main(argv)
+
+    assert rc == 2
+    assert "pass --device-name" in capsys.readouterr().out
+    assert not devices.called
