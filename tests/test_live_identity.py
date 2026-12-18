@@ -26,10 +26,11 @@ from music_intel_mcp.live_identity import (
     LiveIdentityResolver,
     LiveNegativeCache,
     ProvenanceSidecar,
+    SpotifyHistoryIndex,
     TitleArtistYoutubeIndex,
     normalize_track_name,
 )
-from music_intel_mcp.models import ListenEvent, TrackRef
+from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef
 from music_intel_mcp.youtube_music import _TOPIC_SUFFIX
 
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
@@ -408,3 +409,96 @@ def test_youtube_history_index_from_events_ambiguous_key_drops_out():
     index = TitleArtistYoutubeIndex.from_events(events)
 
     assert index.lookup(title="Song", artist="Artist") is None
+
+
+# --- #326: own-history rung + rung errors fall through ----------------------- #
+
+
+def _sp_event(spotify_id: str, *, title="Song", artist="Artist", skipped=None, isrc=None):
+    return ListenEvent(
+        track=TrackRef(name=title, artist=artist, spotify_id=spotify_id, isrc=isrc),
+        played_at=T0,
+        source="spotify_extended",
+        context=PlayContext(skipped=skipped) if skipped is not None else None,
+    )
+
+
+def test_resolve_history_rung_hits_first_and_skips_network_rungs():
+    """#326 decision 2: a title/artist already in the participant's history
+    resolves to that history track with no network rung called."""
+    index = SpotifyHistoryIndex.from_events([_sp_event("S1", title="Song (feat. X)")])
+    spotify_search = InMemorySpotifySearchSource({("Song", "Artist"): "SP-other"})
+    acoustid = InMemoryAcoustIdSource({"fp1": [AcoustIdMatch(score=0.95, mbid="M-1")]})
+    resolver = LiveIdentityResolver(
+        history_index=index, spotify_search=spotify_search, acoustid_source=acoustid
+    )
+
+    ident = resolver.resolve(title="Song", artist="Artist", fingerprint="fp1", duration_s=180)
+
+    assert ident.level == "history"
+    assert ident.spotify_id == "S1"
+    assert ident.history_key == "spotify:S1"
+    assert ident.name_key == normalize_track_name("Song", "Artist")
+    assert spotify_search.calls == [] and acoustid.calls == []
+
+
+def test_history_index_most_valid_plays_wins_then_smaller_key():
+    events = [
+        _sp_event("S-b"),
+        _sp_event("S-b"),
+        _sp_event("S-a"),
+        # skipped plays are not valid plays and must not outvote S-b
+        _sp_event("S-a", skipped=True),
+        _sp_event("S-a", skipped=True),
+        # a tie between two other ids goes to the lexicographically smaller key
+        _sp_event("S-y", title="Other"),
+        _sp_event("S-x", title="Other"),
+    ]
+
+    index = SpotifyHistoryIndex.from_events(events)
+
+    match = index.lookup(title="Song", artist="Artist")
+    assert (match.spotify_id, match.track_key, match.candidates) == ("S-b", "spotify:S-b", 2)
+    assert index.lookup(title="Other", artist="Artist").spotify_id == "S-x"
+    assert index.lookup(title="Nope", artist="Artist") is None
+
+
+def test_history_index_track_key_is_the_history_canonical_key():
+    """The alias winner must be the key timbre selection derives from history
+    (canonical_track_id), which prefers isrc over spotify."""
+    index = SpotifyHistoryIndex.from_events([_sp_event("S1", isrc="ISRC-1")])
+
+    assert index.lookup(title="Song", artist="Artist").track_key == "isrc:ISRC-1"
+
+
+class _RaisingSpotifySearch:
+    def search(self, *, title: str, artist: str) -> str | None:
+        raise RuntimeError("https://api.example/?client=SECRET-KEY failed")
+
+
+class _RaisingAcoustId:
+    def match(self, fingerprint: str, duration_s: float) -> list[AcoustIdMatch]:
+        raise ConnectionError("https://api.acoustid.org/v2/lookup?client=SECRET-KEY")
+
+
+def test_resolve_rung_error_falls_through_and_is_recorded_without_message(tmp_path: Path):
+    """#326 decision 4 (S3): a raising rung is a miss for this capture, the
+    next rung runs, and only the exception type is kept -- AcoustID error
+    URLs carry the API key."""
+    cache = LiveNegativeCache(tmp_path, now=lambda: T0)
+    mb_name_search = InMemoryMusicBrainzNameSearchSource({("Song", "Artist"): "M-2"})
+    resolver = LiveIdentityResolver(
+        acoustid_source=_RaisingAcoustId(),
+        spotify_search=_RaisingSpotifySearch(),
+        mb_name_search=mb_name_search,
+        negative_cache=cache,
+    )
+
+    ident = resolver.resolve(title="Song", artist="Artist", fingerprint="fp1", duration_s=180)
+
+    assert ident.level == "mb_name"
+    assert ident.mbid == "M-2"
+    assert ident.rung_errors == ["acoustid: ConnectionError", "spotify_search: RuntimeError"]
+    assert "SECRET" not in ident.model_dump_json()
+    # an error is not a miss: no negative-cache entry, so the next play retries
+    assert cache.get("acoustid:fp1") is False

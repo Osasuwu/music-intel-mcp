@@ -64,6 +64,14 @@ HISTORY_TITLE_MATCH_TIER = "history_title_match"
 _SCORE_GATED_LEVELS = {"acoustid", "isrc", "mbid"}
 _NEAR_MISS_LEVELS = {"spotify_search", "mb_name"}
 
+# #326: tiers of the pool aliases a capture writes. ``collector_history`` joins
+# a name-keyed capture to the participant's own history track (the history
+# rung's hit); ``collector_spotify_search`` joins the Spotify id a search hit
+# found to the deeper isrc/mbid key the capture was stored under.
+COLLECTOR_HISTORY_TIER = "collector_history"
+COLLECTOR_SPOTIFY_SEARCH_TIER = "collector_spotify_search"
+_DEEPER_THAN_SPOTIFY_LEVELS = {"isrc", "mbid"}
+
 
 def live_capture_journal_path(store: UserStore) -> Path:
     return store.root / "live_capture_journal.jsonl"
@@ -108,12 +116,29 @@ def _append_youtube_near_miss(
         fh.write(json.dumps(entry) + "\n")
 
 
-def _journal_live_discard(
+class LiveCaptureJournalEntry(ReplayJournalEntry):
+    """One line of ``live_capture_journal.jsonl`` (#326 decision 5): every
+    capture pass that reached the resolver, accepted or discarded, with the
+    raw media-session strings and the rung that keyed it, so a later link
+    step or a debugger can see why a record carries the key it does.
+    ``rung_errors`` holds ``"<rung>: <ExceptionType>"`` only, never the
+    message (an AcoustID error URL carries the API key)."""
+
+    raw_title: str
+    raw_artist: str
+    level: str
+    rung_errors: list[str] = []
+
+
+def _journal_live_capture(
     journal_path: Path | None,
     *,
     track_id: str,
-    outcome: LiveCaptureOutcome,
+    outcome: str,
     reason: str,
+    raw_title: str,
+    raw_artist: str,
+    identity: LiveResolvedIdentity,
     now: Callable[[], datetime],
 ) -> None:
     if journal_path is None:
@@ -121,8 +146,16 @@ def _journal_live_discard(
     ts = now().isoformat()
     append_replay_journal_entry(
         journal_path,
-        ReplayJournalEntry(
-            track_id=track_id, outcome=outcome, started_at=ts, ended_at=ts, reason=reason
+        LiveCaptureJournalEntry(
+            track_id=track_id,
+            outcome=outcome,
+            started_at=ts,
+            ended_at=ts,
+            reason=reason,
+            raw_title=raw_title,
+            raw_artist=raw_artist,
+            level=identity.level,
+            rung_errors=list(identity.rung_errors),
         ),
     )
 
@@ -226,16 +259,30 @@ def run_live_capture_spike(
     # to discard it).
     if sink.duration_s + 1e-9 < duration_s:
         reason = f"captured {sink.duration_s:.2f}s < window {duration_s:.2f}s"
-        _journal_live_discard(
-            journal_path, track_id=track_id, outcome="short", reason=reason, now=now
+        _journal_live_capture(
+            journal_path,
+            track_id=track_id,
+            outcome="short",
+            reason=reason,
+            raw_title=now_playing.title,
+            raw_artist=now_playing.artist,
+            identity=identity,
+            now=now,
         )
         return LiveCaptureResult(
             identity=identity, inference=None, analysis_path=None, outcome="short"
         )
     if _rms(pcm) < rms_threshold:
         reason = f"rms below threshold {rms_threshold}"
-        _journal_live_discard(
-            journal_path, track_id=track_id, outcome="silent", reason=reason, now=now
+        _journal_live_capture(
+            journal_path,
+            track_id=track_id,
+            outcome="silent",
+            reason=reason,
+            raw_title=now_playing.title,
+            raw_artist=now_playing.artist,
+            identity=identity,
+            now=now,
         )
         return LiveCaptureResult(
             identity=identity, inference=None, analysis_path=None, outcome="silent"
@@ -275,9 +322,32 @@ def run_live_capture_spike(
                     artist=now_playing.artist,
                 )
 
+    # #326 decisions 2-3: join the capture's key to the key history uses, as
+    # a frozen pool alias, only once the gate above has accepted the capture.
+    # A history-rung hit keeps its name: key (a spotify: key would claim the
+    # replay leg's first-write-wins slot for that track) and aliases it to the
+    # history track; a Spotify search hit stored under a deeper isrc/mbid key
+    # aliases the Spotify id, which is how history keys it, to that key.
+    if identity.level == "history" and identity.history_key is not None:
+        store.append_analysis_alias(track_id, identity.history_key, tier=COLLECTOR_HISTORY_TIER)
+    elif identity.level in _DEEPER_THAN_SPOTIFY_LEVELS and identity.spotify_id is not None:
+        store.append_analysis_alias(
+            f"spotify:{identity.spotify_id}", track_id, tier=COLLECTOR_SPOTIFY_SEARCH_TIER
+        )
+
     # #126 AC1/AC4: dedup purely off the identity waterfall + local store — an
     # already-analyzed track is skipped, no re-inference (the expensive step).
     if store.has_audio_analysis(track_id):
+        _journal_live_capture(
+            journal_path,
+            track_id=track_id,
+            outcome="accepted",
+            reason="already analysed",
+            raw_title=now_playing.title,
+            raw_artist=now_playing.artist,
+            identity=identity,
+            now=now,
+        )
         return LiveCaptureResult(
             identity=identity,
             inference=None,
@@ -322,6 +392,16 @@ def run_live_capture_spike(
         # #313: live capture joins the track wherever the listener is, so the
         # start of the window is not known; its length is the pass's window.
         window=CaptureWindow("live", window_start_s=None, window_len_s=duration_s),
+    )
+    _journal_live_capture(
+        journal_path,
+        track_id=track_id,
+        outcome="accepted",
+        reason="analysed",
+        raw_title=now_playing.title,
+        raw_artist=now_playing.artist,
+        identity=identity,
+        now=now,
     )
 
     return LiveCaptureResult(identity=identity, inference=inference, analysis_path=analysis_path)
