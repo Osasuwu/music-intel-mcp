@@ -217,6 +217,7 @@ _MEL_HOP_SIZE = 256
 _MEL_N_BANDS = 96
 _MEL_LOG_SCALE = 10000.0
 _PATCH_FRAMES = 128
+_PATCH_BATCH = 64  # patches per ONNX call in embed_patches
 
 # #194: gain-invariance target and degenerate-signal floor. RMS (not peak, not
 # LUFS) to a fixed -20 dBFS -- see docs/domain/gain-invariant-mel.md
@@ -238,22 +239,32 @@ def _normalize_rms(mono: np.ndarray) -> tuple[np.ndarray, float]:
     return mono * (_RMS_NORMALIZATION_TARGET / rms), rms
 
 
-def _mel_patches(pcm: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
+def _mono_at_model_rate(pcm: np.ndarray, sample_rate: int) -> np.ndarray:
+    """Downmix to mono and resample to the model's 16 kHz, in float64.
+
+    #194 AC3: the mel/log pipeline runs in float64 end-to-end, casting down
+    to float32 only on the final patch array (the ONNX model's input dtype).
+    A float32 signal carries ~1e-7 relative rounding noise whose *absolute*
+    size scales with the signal's magnitude -- since the three gain levels
+    this feeds into differ in magnitude before normalization divides it back
+    out, that noise doesn't cancel and shows up as a gain-dependent residual
+    after the log/mel nonlinearity. float64 pushes it below the noise floor
+    of the tolerance this front-end is contracted to (rtol=1e-4, atol=1e-5)."""
     import librosa
 
-    # #194 AC3: the mel/log pipeline runs in float64 end-to-end, casting down
-    # to float32 only on the final patch array (the ONNX model's input dtype).
-    # A float32 signal carries ~1e-7 relative rounding noise whose *absolute*
-    # size scales with the signal's magnitude -- since the three gain levels
-    # this feeds into differ in magnitude before normalization divides it back
-    # out, that noise doesn't cancel and shows up as a gain-dependent residual
-    # after the log/mel nonlinearity. float64 pushes it below the noise floor
-    # of the tolerance this front-end is contracted to (rtol=1e-4, atol=1e-5).
     mono = pcm.mean(axis=1) if pcm.ndim == 2 else pcm
     mono = mono.astype(np.float64)
     if sample_rate != DISCOGS_EFFNET_SAMPLE_RATE:
         mono = librosa.resample(mono, orig_sr=sample_rate, target_sr=DISCOGS_EFFNET_SAMPLE_RATE)
-    mono, input_rms = _normalize_rms(mono)
+    return mono
+
+
+def _power_mel(mono: np.ndarray) -> np.ndarray:
+    """The mel power spectrogram of a 16 kHz mono signal, ``(frames, bands)``
+    float64, before the log. Power is linear in the signal's power, so a gain
+    g on the signal is a factor g**2 here (the section probe relies on that to
+    apply several gains to one spectrogram, #312)."""
+    import librosa
 
     mel = librosa.feature.melspectrogram(
         y=mono,
@@ -264,7 +275,18 @@ def _mel_patches(pcm: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
         window=np.hanning(_MEL_FRAME_SIZE),  # symmetric Hann, as Essentia's Windowing
         power=2.0,  # #198: Essentia's MelBands(type='power')
     )
-    log_mel = np.log10(1.0 + _MEL_LOG_SCALE * mel).T  # (frames, bands), float64
+    return mel.T
+
+
+def _log_mel(power_mel: np.ndarray) -> np.ndarray:
+    """Essentia's log compression, log10(1 + 10000 x)."""
+    return np.log10(1.0 + _MEL_LOG_SCALE * power_mel)
+
+
+def _mel_patches(pcm: np.ndarray, sample_rate: int) -> tuple[np.ndarray, float]:
+    mono = _mono_at_model_rate(pcm, sample_rate)
+    mono, input_rms = _normalize_rms(mono)
+    log_mel = _log_mel(_power_mel(mono))  # (frames, bands), float64
 
     n_frames = log_mel.shape[0]
     if n_frames < _PATCH_FRAMES:
@@ -312,6 +334,18 @@ class DiscogsEffnetOnnxModel:
         outputs = session.run(["embeddings"], {input_name: patches})
         # One embedding per 128-frame patch -> mean-pool into a track-level vector.
         return np.asarray(outputs[0]).mean(axis=0)
+
+    def embed_patches(self, patches: np.ndarray) -> np.ndarray:
+        """One embedding per mel patch, ``(n_patches, dims)``, unpooled: the
+        section probe (#312) keeps patch embeddings and pools them itself.
+        Runs in batches so a hop-64 full track stays under the RSS ceiling."""
+        session = self._ensure_session()
+        input_name = session.get_inputs()[0].name
+        rows = []
+        for start in range(0, patches.shape[0], _PATCH_BATCH):
+            batch = patches[start : start + _PATCH_BATCH].astype(np.float32)
+            rows.append(np.asarray(session.run(["embeddings"], {input_name: batch})[0]))
+        return np.concatenate(rows, axis=0)
 
 
 class MtgJamendoClassifier:
