@@ -145,7 +145,7 @@ What the operator does:
 
    - **What it needs.** `SPOTIFY_CLIENT_ID` and a `spotify-login` on that root, for the track durations. It also needs yt-dlp and ffmpeg, and the Discogs-EffNet model (`DISCOGS_EFFNET_MODEL_PATH`).
    - **Where it refuses.** It refuses a participant root before it reads a token or sends a search.
-   - **Stopping and resuming.** It can be stopped at any time. Rerun it with the same `--sample-size` and `--seed` to resume: it skips every track already in `section_probe/offline_journal.jsonl`.
+   - **Stopping and resuming.** It can be stopped at any time. Rerun it with the same `--sample-size` and `--seed` to resume: it skips every track already in `section_probe/offline_journal.jsonl`, except the ones whose duration lookup or YouTube search failed (a network drop, a rate limit), which it retries. After an outage, rerun it.
    - **Disk.** It needs about 6 GB for 2,000 tracks.
 3. **Run the live stage** on the same root, about 7 replay hours over 1–2 nights. Nothing the probe writes goes to the pool.
 4. **Read the report and apply the rule as written.** It gives three results:

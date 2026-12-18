@@ -18,6 +18,7 @@ from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef
 from music_intel_mcp.section_probe_offline import (
     LUFS_TARGET,
     SearchCandidate,
+    SearchFailedError,
     embed_probe_track,
     format_offline_report,
     integrated_loudness,
@@ -183,6 +184,23 @@ def test_integrated_loudness_of_a_full_scale_sine_is_minus_three_lufs():
     sine = np.sin(2 * np.pi * 997.0 * t)
     assert integrated_loudness(sine, SR) == pytest.approx(-3.01, abs=0.1)
     assert integrated_loudness(0.1 * sine, SR) == pytest.approx(-23.01, abs=0.1)
+
+
+def test_integrated_loudness_gates_out_a_signal_below_minus_seventy_lufs():
+    # a sine at -80 LUFS: every block falls under the absolute gate
+    t = np.arange(10 * SR) / SR
+    faint = 10 ** (-77.0 / 20) * np.sin(2 * np.pi * 997.0 * t)
+    assert integrated_loudness(faint, SR) is None
+
+
+def test_integrated_loudness_relative_gate_drops_a_quiet_stretch():
+    # 10 s at -9 LUFS, then 10 s 15 dB quieter. Ungated, the mean power gives
+    # about -11.9 LUFS; the -10 LU relative gate drops the quiet half, so the
+    # result is the loud half's -9.
+    t = np.arange(10 * SR) / SR
+    sine = np.sin(2 * np.pi * 997.0 * t)
+    signal = np.concatenate([0.5 * sine, 0.5 * 10 ** (-15.0 / 20) * sine])
+    assert integrated_loudness(signal, SR) == pytest.approx(-9.03, abs=0.3)
 
 
 # --------------------------------------------------------------------------- #
@@ -372,6 +390,135 @@ def test_rerun_resumes_the_same_sample_without_searching_again(tmp_path):
     assert len(_journal(store)) == 6
 
 
+def test_quiet_decode_is_silent_by_its_raw_level_before_any_gain(tmp_path):
+    # raw RMS ~0.0035 is under the 0.01 gate; normalised it would be far over
+    store, search, decoder, durations = _probe_world(tmp_path)
+    decoder.frames["ytA"] = AudioFrame(samples=_tone(30.0, amp=0.005), sample_rate=SR)
+
+    _run(store, search, decoder, durations)
+
+    by_track = {line["track_id"]: line for line in _journal(store)}
+    assert by_track["spotify:aaa"]["outcome"] == "silent"
+    assert not offline_track_path(store, "spotify:aaa").exists()
+
+
+def test_rerun_probes_only_the_tracks_missing_from_the_journal(tmp_path):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    _run(store, search, decoder, durations)
+    path = offline_journal_path(store)
+    kept = [line for line in _journal(store) if line["track_id"] != "spotify:bbb"]
+    path.write_text("".join(json.dumps(line) + "\n" for line in kept), encoding="utf-8")
+
+    search.queries.clear()
+    _run(store, search, decoder, durations)
+
+    assert search.queries == ["Band B Song B"]
+    assert {line["track_id"] for line in _journal(store)} >= {"spotify:aaa", "spotify:bbb"}
+
+
+def test_rerun_with_another_sample_size_or_seed_is_refused(tmp_path):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    _run(store, search, decoder, durations)
+
+    with pytest.raises(ValueError, match="sample"):
+        _run(store, search, decoder, durations, sample_size=5)
+    with pytest.raises(ValueError, match="seed"):
+        run_offline_probe(
+            store,
+            sample_size=10,
+            seed=1,
+            search=search,
+            decoder=decoder,
+            spotify_duration_s=lambda sid: durations[sid],
+            embedder=MeanBandEmbedder(),
+        )
+
+
+class FailingSearch(FakeSearch):
+    def search(self, query: str) -> list[SearchCandidate]:
+        self.queries.append(query)
+        raise SearchFailedError("HTTP 429")
+
+
+def test_rerun_retries_tracks_whose_lookup_or_search_failed(tmp_path):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    failing = FailingSearch({})
+    lookups = {"bbb": 0}
+
+    def flaky_duration(sid):
+        if sid == "bbb" and lookups["bbb"] == 0:
+            lookups["bbb"] += 1
+            raise ConnectionError("reset")
+        return durations[sid]
+
+    def run(s):
+        return run_offline_probe(
+            store,
+            sample_size=10,
+            seed=0,
+            search=s,
+            decoder=decoder,
+            spotify_duration_s=flaky_duration,
+            embedder=MeanBandEmbedder(),
+        )
+
+    run(failing)
+    first = {line["track_id"]: line for line in _journal(store)}
+    assert first["spotify:aaa"]["reason"].startswith("search_failed")
+    assert first["spotify:bbb"]["reason"].startswith("duration_lookup_failed")
+
+    run(search)
+
+    report = offline_report(store)
+    assert report.outcomes.get("ok") == 1
+    assert "Band A Song A" in search.queries
+    assert "Band B Song B" in search.queries
+    # the track without a Spotify id is a final rejection, not retried
+    assert all("Band D" not in q for q in search.queries)
+
+
+def test_a_truncated_last_journal_line_does_not_block_resume_or_report(tmp_path):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    _run(store, search, decoder, durations)
+    path = offline_journal_path(store)
+    kept = [line for line in _journal(store) if line["track_id"] != "spotify:bbb"]
+    body = "".join(json.dumps(line) + "\n" for line in kept)
+    path.write_text(body + '{"track_id": "spotify:bbb", "outc', encoding="utf-8")
+
+    search.queries.clear()
+    _run(store, search, decoder, durations)
+
+    assert search.queries == ["Band B Song B"]
+    assert offline_report(store).journaled == 6
+    assert _journal_lines_parse_except_the_truncated_one(path) == 6
+
+
+def _journal_lines_parse_except_the_truncated_one(path) -> int:
+    good = 0
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        try:
+            json.loads(raw)
+        except json.JSONDecodeError:
+            assert raw.startswith('{"track_id": "spotify:bbb", "outc')
+            continue
+        good += 1
+    return good
+
+
+def test_a_failed_track_write_leaves_no_file_behind(tmp_path, monkeypatch):
+    store, search, decoder, durations = _probe_world(tmp_path)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(np, "savez", boom)
+    with pytest.raises(OSError):
+        _run(store, search, decoder, durations)
+
+    offline = offline_track_path(store, "spotify:aaa").parent
+    assert not offline.exists() or not any(offline.iterdir())
+
+
 def test_run_refuses_a_participant_root_and_sends_no_query(tmp_path):
     store = UserStore(root=tmp_path / "participants" / "p1")
     t = TrackRef(spotify_id="aaa", name="Song A", artist="Band A")
@@ -455,3 +602,25 @@ def test_report_prints_match_rate_and_every_rejected_track(tmp_path):
     assert "spotify:bad0" in text
     assert "no result within 2.0 s" in text
     assert "no conclusion" in text
+
+
+def test_match_rate_counts_every_outcome_by_the_documented_definition(tmp_path):
+    # searched: ok, duration_rejected, no_results, unavailable, silent (5);
+    # matched: ok, unavailable, silent (3); no_spotify_id never searched
+    store, search, decoder, durations = _probe_world(tmp_path)
+    _run(store, search, decoder, durations)
+
+    report = offline_report(store)
+
+    assert (report.searched, report.matched) == (5, 3)
+    assert report.match_rate == pytest.approx(0.6)
+
+
+def test_match_rate_leaves_out_a_failed_duration_lookup(tmp_path):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    del durations["bbb"]
+    _run(store, search, decoder, durations)
+
+    report = offline_report(store)
+
+    assert (report.searched, report.matched) == (4, 3)

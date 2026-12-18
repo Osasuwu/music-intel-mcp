@@ -476,10 +476,16 @@ def save_probe_track(path: Path, embeddings: ProbeEmbeddings, meta: dict) -> Non
     full_meta = {**meta, "windows": windows_meta, "gains": embeddings.gains}
     arrays["meta"] = np.array(json.dumps(full_meta))
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".npz")
-    with os.fdopen(fd, "wb") as fh:
-        np.savez(fh, **arrays)
-    os.replace(tmp, path)
+    # The temp name does not end in .npz, so a reader globbing *.npz never
+    # sees a partial file, and a failed write removes it.
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-", suffix=".part")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            np.savez(fh, **arrays)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def load_probe_track(path: Path) -> ProbeTrack:
@@ -518,21 +524,47 @@ class OfflineJournalEntry:
 def _append_journal(store: UserStore, entry: OfflineJournalEntry) -> None:
     path = offline_journal_path(store)
     path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(asdict(entry), ensure_ascii=False) + "\n"
+    # A run killed mid-write leaves a last line with no newline: start on a
+    # fresh line so the next entry is not glued to the broken one.
+    if path.exists() and path.stat().st_size:
+        with path.open("rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            if fh.read(1) != b"\n":
+                line = "\n" + line
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(asdict(entry), ensure_ascii=False) + "\n")
+        fh.write(line)
 
 
 def read_offline_journal(store: UserStore) -> dict[str, dict]:
-    """The last journal line per track (a later line supersedes an earlier)."""
+    """The last journal line per track (a later line supersedes an earlier).
+    A line that does not parse — one cut short by a killed run — is skipped,
+    so its track counts as not yet probed and a resume probes it again."""
     path = offline_journal_path(store)
     if not path.exists():
         return {}
     lines: dict[str, dict] = {}
     for raw in path.read_text(encoding="utf-8").splitlines():
-        if raw.strip():
+        if not raw.strip():
+            continue
+        try:
             entry = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and "track_id" in entry:
             lines[entry["track_id"]] = entry
     return lines
+
+
+# Rejections a later run retries: the lookup or search failed (a network
+# drop, a rate limit), so the track itself was never judged.
+_RETRYABLE_REASONS = ("duration_lookup_failed", "search_failed")
+
+
+def _is_retryable(entry: dict) -> bool:
+    return entry.get("outcome") == "unmatched" and str(entry.get("reason") or "").startswith(
+        _RETRYABLE_REASONS
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -577,7 +609,7 @@ def run_offline_probe(
     skipped = 0
     for track in sample:
         track_id = canonical_track_id(track)
-        if track_id in done:
+        if track_id in done and not _is_retryable(done[track_id]):
             skipped += 1
             continue
         entry = _probe_one(
