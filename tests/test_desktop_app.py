@@ -9,11 +9,21 @@ from __future__ import annotations
 import sys
 import threading
 import types
+from datetime import UTC, datetime
 
 import pytest
 
 import music_intel_mcp.desktop_app as desktop_app
 import music_intel_mcp.inference as inference
+from music_intel_mcp.identity import MusicBrainzIsrcIndex
+from music_intel_mcp.live_identity import (
+    InMemoryAcoustIdSource,
+    InMemorySpotifySearchSource,
+    LiveIdentityResolver,
+    SpotifyHistoryIndex,
+    TitleArtistYoutubeIndex,
+)
+from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.store import UserStore
 
 
@@ -139,3 +149,116 @@ def test_startup_failure_is_shown_in_tray_status(tmp_path, monkeypatch, target, 
     desktop_app._run_loop(threading.Event(), status, UserStore(root=tmp_path))
 
     assert status.get() == "stopped: fatal error (discogs-effnet model not found)"
+
+
+# --- #326: the tray reads dotenv, wires the own-history rung, names its rungs -- #
+
+
+def test_main_loads_dotenv_before_opening_the_store(tmp_path, monkeypatch, fake_tray):
+    """The tray never loaded the dotenv file the CLI loads, so every credential
+    set there was invisible to it and only the name rung ran (#326 root cause).
+    A data root set only in that file proves it is loaded before the store."""
+    from dotenv import load_dotenv as real_load_dotenv
+
+    monkeypatch.setattr(desktop_app, "load_dotenv", real_load_dotenv)
+    monkeypatch.delenv("MUSIC_INTEL_DATA_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "from-dotenv"
+    (tmp_path / ".env").write_text(f"MUSIC_INTEL_DATA_DIR={root.as_posix()}\n", encoding="utf-8")
+    captured: dict[str, UserStore] = {}
+    monkeypatch.setattr(
+        desktop_app, "_run_loop", lambda stop, status, store: captured.update(store=store)
+    )
+
+    assert desktop_app.main([]) == 0
+    assert captured["store"].root == root
+
+
+def test_build_live_resolver_wires_the_own_history_rung(tmp_path, monkeypatch):
+    for name in ("ACOUSTID_API_KEY", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
+        monkeypatch.delenv(name, raising=False)
+    store = UserStore(root=tmp_path)
+    store.replace_history(
+        [
+            ListenEvent(
+                track=TrackRef(name="Song", artist="Artist", spotify_id="S1"),
+                played_at=datetime(2026, 1, 1, tzinfo=UTC),
+                source="spotify_extended",
+            )
+        ]
+    )
+
+    resolver = desktop_app._build_live_resolver(store)
+
+    identity = resolver.resolve(title="Song", artist="Artist", fingerprint=None, duration_s=None)
+    assert (identity.level, identity.history_key) == ("history", "spotify:S1")
+
+
+def test_rung_summary_names_each_rung_and_why_it_is_off(tmp_path, monkeypatch):
+    # configured, but the file is not there: lookups would all miss
+    monkeypatch.setenv("MUSICBRAINZ_ISRC_INDEX", str(tmp_path / "missing.tsv"))
+    resolver = LiveIdentityResolver(
+        history_index=SpotifyHistoryIndex.from_events([]),
+        acoustid_source=InMemoryAcoustIdSource({}),
+        spotify_search=InMemorySpotifySearchSource({}),
+        isrc_index=MusicBrainzIsrcIndex(),
+        youtube_history_index=TitleArtistYoutubeIndex({"k": "y1"}),
+    )
+
+    summary = desktop_app.rung_summary(resolver, fpcalc_on_path=False)
+
+    assert summary == (
+        "rungs on: spotify, youtube; off: history (no Spotify history), "
+        "acoustid (fpcalc not on PATH), isrc→mbid (no MusicBrainz ISRC index)"
+    )
+
+
+def test_rung_summary_with_every_rung_available(tmp_path):
+    index_file = tmp_path / "isrc_to_mbid.tsv"
+    index_file.write_text("ISRC-1\tM-1\n", encoding="utf-8")
+    events = [
+        ListenEvent(
+            track=TrackRef(name="Song", artist="Artist", spotify_id="S1"),
+            played_at=datetime(2026, 1, 1, tzinfo=UTC),
+            source="spotify_extended",
+        )
+    ]
+    resolver = LiveIdentityResolver(
+        history_index=SpotifyHistoryIndex.from_events(events),
+        acoustid_source=InMemoryAcoustIdSource({}),
+        spotify_search=InMemorySpotifySearchSource({}),
+        isrc_index=MusicBrainzIsrcIndex(path=index_file),
+        youtube_history_index=TitleArtistYoutubeIndex({"k": "y1"}),
+    )
+
+    summary = desktop_app.rung_summary(resolver, fpcalc_on_path=True)
+
+    assert summary == "rungs on: history, acoustid, spotify, isrc→mbid, youtube"
+
+
+def test_rung_summary_without_credentials(monkeypatch):
+    monkeypatch.delenv("MUSICBRAINZ_ISRC_INDEX", raising=False)
+    monkeypatch.delenv("MUSICBRAINZ_DUMP_DIR", raising=False)
+
+    summary = desktop_app.rung_summary(LiveIdentityResolver(), fpcalc_on_path=True)
+
+    assert summary == (
+        "rungs on: none; off: history (no Spotify history), acoustid (no ACOUSTID_API_KEY), "
+        "spotify (no Spotify credentials), isrc→mbid (no MusicBrainz ISRC index), "
+        "youtube (no YouTube history)"
+    )
+
+
+def test_run_loop_shows_the_rung_summary_in_the_tray(tmp_path, monkeypatch):
+    resolver = LiveIdentityResolver(acoustid_source=InMemoryAcoustIdSource({}))
+    monkeypatch.setattr(desktop_app, "_build_live_resolver", lambda store: resolver)
+    monkeypatch.setattr(inference, "DiscogsEffnetOnnxModel", lambda: object())
+    monkeypatch.setattr(inference, "MtgJamendoClassifier", lambda: object())
+    monkeypatch.setattr(desktop_app, "run_continuous_capture", lambda **_kwargs: None)
+    monkeypatch.setattr(desktop_app.shutil, "which", lambda name: None)
+    status = desktop_app._Status()
+
+    desktop_app._run_loop(threading.Event(), status, UserStore(root=tmp_path))
+
+    assert status.get_rungs() == desktop_app.rung_summary(resolver, fpcalc_on_path=False)
+    assert "acoustid (fpcalc not on PATH)" in status.get_rungs()

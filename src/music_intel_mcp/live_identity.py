@@ -228,6 +228,9 @@ class TitleArtistYoutubeIndex:
     def lookup(self, *, title: str, artist: str) -> str | None:
         return self._map.get(normalize_track_name(title, artist))
 
+    def __len__(self) -> int:
+        return len(self._map)
+
 
 @dataclass(frozen=True)
 class HistoryMatch:
@@ -281,6 +284,9 @@ class SpotifyHistoryIndex:
 
     def lookup(self, *, title: str, artist: str) -> HistoryMatch | None:
         return self._map.get(normalize_track_name(title, artist))
+
+    def __len__(self) -> int:
+        return len(self._map)
 
 
 class AcoustIdApiSource:

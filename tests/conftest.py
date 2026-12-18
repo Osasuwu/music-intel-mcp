@@ -20,6 +20,10 @@ def _no_real_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
     import music_intel_mcp.cli as cli
 
     monkeypatch.setattr(cli, "load_dotenv", lambda *args, **kwargs: False)
+    # The tray loads it too (#326).
+    import music_intel_mcp.desktop_app as desktop_app
+
+    monkeypatch.setattr(desktop_app, "load_dotenv", lambda *args, **kwargs: False)
     # A node operator's shell exports the pool (#263); a test that wants one
     # sets it itself, so a developer's real pool is never written to.
     monkeypatch.delenv("MUSIC_INTEL_POOL_DIR", raising=False)

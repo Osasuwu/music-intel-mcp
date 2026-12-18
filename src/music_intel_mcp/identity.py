@@ -226,6 +226,14 @@ class MusicBrainzIsrcIndex:
             return Path(dump_dir) / _DEFAULT_INDEX_FILENAME
         return None
 
+    def available_path(self) -> Path | None:
+        """The index file lookups will read, or ``None`` when none is
+        configured or the configured file does not exist (every lookup then
+        misses). Lets a caller say the rung is off instead of silently
+        running it empty (#326)."""
+        path = self._resolve_path()
+        return path if path is not None and path.exists() else None
+
     def _load(self) -> dict[str, list[str]]:
         if self._map is not None:
             return self._map
