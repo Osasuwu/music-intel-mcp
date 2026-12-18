@@ -444,17 +444,19 @@ def run_replay_capture(
         except Exception:
             logger.exception("driver.pause() failed on the capture's own path")
 
-    def _interrupted() -> ReplayOutcome | None:
-        """Poll ``control`` before a read: ``stopped``, ``yielded`` or None."""
+    def _interrupted() -> ReplayCaptureOutcome | None:
+        """Poll ``control`` before a read: the finished ``stopped`` or
+        ``yielded`` attempt, or None to go on reading. A yield carries the
+        reason its pause began with (#325), else the organic-session one."""
         nonlocal paused
         if control is None:
             return None
         if control.poll() == "stop":
             _pause()
-            return "stopped"
+            return _finish("stopped", reason=_STOP_REASON)
         if control.pause_epoch != epoch0:
             paused = True  # RunControl paused the driver when the pause began
-            return "yielded"
+            return _finish("yielded", reason=control.last_pause_reason or _YIELD_REASON)
         return None
 
     sink: RingBufferSink | None = None
@@ -475,8 +477,8 @@ def run_replay_capture(
 
         waited = 0.0
         while waited < max_silence_wait_s:
-            if (stop := _interrupted()) is not None:
-                return _finish(stop, reason=_STOP_REASON if stop == "stopped" else _YIELD_REASON)
+            if (done := _interrupted()) is not None:
+                return done
             frame = capture.read(poll_interval_s)
             if expected_sample_rate is not None and frame.sample_rate != expected_sample_rate:
                 _pause()
@@ -505,8 +507,8 @@ def run_replay_capture(
             return _finish("silent", reason="no signal above threshold before max wait")
 
         while sink.total_samples < window_samples:
-            if (stop := _interrupted()) is not None:
-                return _finish(stop, reason=_STOP_REASON if stop == "stopped" else _YIELD_REASON)
+            if (done := _interrupted()) is not None:
+                return done
             frame = capture.read(poll_interval_s)
             if frame.samples.shape[0] == 0:
                 break
@@ -617,6 +619,7 @@ def process_replay_queue(
     sleep: Callable[[float], None] = time.sleep,
     notifier: Notifier | None = None,
     retryable_play_failure: Callable[[str | None], bool] | None = None,
+    pause_reason: Callable[[], str | None] | None = None,
     **run_kwargs,
 ) -> list[ReplayCaptureOutcome]:
     """Drive ``queue`` (mutable, drained in place -- mirrors the CLI's
@@ -662,6 +665,7 @@ def process_replay_queue(
             keep_awake=keep_awake,
             pause_poll_s=pause_poll_s,
             sleep=sleep,
+            pause_reason=pause_reason,
         )
         if control_source is not None
         else None

@@ -475,6 +475,63 @@ def test_a_mirror_of_the_replays_own_track_does_not_make_the_run_yield(tmp_path)
     assert [e for e in _journal(store) if e["outcome"] == "requeued"] == []
 
 
+def test_the_owner_listening_mid_capture_pauses_the_run_until_the_account_is_quiet(tmp_path):
+    # #325: during abc's capture the owner starts his own music on the phone
+    # (Connect moves the account there, so the web player stops). The run
+    # pauses without touching his playback, the attempt yields, and nothing
+    # plays again until the account has read quiet for QUIET_RESUME_S.
+    store = UserStore(root=tmp_path)
+    clock = _Clock()
+    owner = SimpleNamespace(taken=False, cleared_at=None, reads=0)
+    play_times: list[float] = []
+
+    class _OwnersAccount(_Client):
+        def playback_state(self) -> PlaybackState:
+            owner.reads += 1
+            if owner.reads > 500:  # bound the run if nothing ever pauses
+                self.other = None
+            return super().playback_state()
+
+        def play(self, track_id: str) -> None:
+            play_times.append(clock.t)
+            super().play(track_id)
+
+    client = _OwnersAccount()
+
+    class _OwnerStartsListening(_Capture):
+        def read(self, duration_s: float) -> AudioFrame:
+            if not owner.taken:
+                owner.taken = True
+                client.live = replace(client.live, is_playing=False)
+                client.other = _phone()
+            # Shorter than the window, so the capture polls control again.
+            return AudioFrame(samples=_tone(80), sample_rate=16000)
+
+    def owner_stops(t: float) -> None:
+        if client.other is not None and t >= 10.0:
+            client.other = None
+            owner.cleared_at = t
+
+    clock.on_sleep = owner_stops
+
+    results, _ = _run(
+        store,
+        [_t("abc"), _t("def")],
+        client=client,
+        clock=clock,
+        capture=_OwnerStartsListening(),
+    )
+
+    assert [(r.track_id, r.outcome, r.reason) for r in results] == [
+        ("spotify:abc", "yielded", "account_busy"),
+        ("spotify:def", "ok", None),
+        ("spotify:abc", "ok", None),
+    ]
+    assert client.violations == []
+    assert owner.cleared_at == 10.0
+    assert play_times[1] >= owner.cleared_at + QUIET_RESUME_S
+
+
 def test_a_404_track_is_requeued_as_play_failed_once(tmp_path):
     store = UserStore(root=tmp_path)
     client = _Client(reject={"spotify:abc": 404})

@@ -205,6 +205,57 @@ def test_run_control_hides_pause_from_the_loops():
     assert sleeps == [2.0, 2.0]
 
 
+def test_each_pause_keeps_the_reason_it_started_with():
+    # #325: the account reads busy when the pause starts and quiet by the
+    # time it ends; the attempt it interrupted must still say why.
+    reason = {"now": "account_busy"}
+    script = ["pause", "pause", "continue", "pause", "continue"]
+
+    def source() -> str:
+        value = script.pop(0)
+        if value == "continue":
+            reason["now"] = None  # the account went quiet, the pause ends
+        return value
+
+    control = RunControl(
+        source,
+        driver=_Driver(_Capture()),
+        keep_awake=_KeepAwake(),
+        pause_poll_s=0.0,
+        sleep=lambda s: None,
+        pause_reason=lambda: reason["now"],
+    )
+
+    assert control.poll() == "continue"
+    assert control.last_pause_reason == "account_busy"
+    # A later pause for no named reason (a guard) does not inherit it.
+    assert control.poll() == "continue"
+    assert control.last_pause_reason is None
+
+
+def test_a_pause_whose_reason_cannot_be_read_still_pauses_and_names_no_stale_reason():
+    driver = _Driver(_Capture())
+    reasons = iter(["account_busy"])
+
+    def pause_reason() -> str:
+        return next(reasons)  # the second read raises StopIteration
+
+    control = RunControl(
+        _Source(["pause", "continue", "pause", "continue"]),
+        driver=driver,
+        keep_awake=_KeepAwake(),
+        pause_poll_s=0.0,
+        sleep=lambda s: None,
+        pause_reason=pause_reason,
+    )
+
+    assert control.poll() == "continue"
+    assert control.poll() == "continue"
+    assert control.pause_epoch == 2
+    assert driver.pauses == 2
+    assert control.last_pause_reason is None
+
+
 def test_a_stop_during_a_pause_comes_out_as_stop():
     control = RunControl(
         _Source(["pause", "stop"]),
@@ -245,6 +296,44 @@ def test_a_pause_mid_capture_yields_releases_keep_awake_and_requeues(tmp_path):
     assert [(e["outcome"], e["reason"]) for e in _journal(store) if e["outcome"] == "requeued"] == [
         ("requeued", "yielded")
     ]
+
+
+def test_a_pause_mid_capture_journals_the_reason_it_paused_for(tmp_path):
+    store = UserStore(root=tmp_path)
+    source = _Source(["continue", "continue", "pause", "continue"])
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=(capture := _Capture()),
+        driver=_Driver(capture),
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: "account_busy",
+    )
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "account_busy"), ("ok", None)]
+    yielded = [e for e in _journal(store) if e["outcome"] == "yielded"]
+    assert [e["reason"] for e in yielded] == ["account_busy"]
+
+
+def test_a_pause_with_no_named_reason_journals_the_organic_yield(tmp_path):
+    store = UserStore(root=tmp_path)
+    source = _Source(["continue", "continue", "pause", "continue"])
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=(capture := _Capture()),
+        driver=_Driver(capture),
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: None,
+    )
+
+    assert [(r.outcome, r.reason) for r in results][0] == ("yielded", "organic session playing")
 
 
 def test_a_stop_from_control_mid_capture_ends_the_attempt_and_the_run(tmp_path):

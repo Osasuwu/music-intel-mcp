@@ -98,7 +98,12 @@ class _Pausable(Protocol):
 
 
 class RunControl:
-    """Polls ``control_source`` and absorbs ``pause`` (see module docstring)."""
+    """Polls ``control_source`` and absorbs ``pause`` (see module docstring).
+
+    ``pause_reason``, when given, is read once as each pause begins, right
+    after the source said ``pause``; :attr:`last_pause_reason` keeps it (None
+    for a pause it does not name) so the interrupted attempt can journal why
+    (#325: the owner's account was busy, not an organic session)."""
 
     def __init__(
         self,
@@ -108,19 +113,28 @@ class RunControl:
         keep_awake: KeepAwake,
         pause_poll_s: float = DEFAULT_PAUSE_POLL_S,
         sleep: Callable[[float], None] = time.sleep,
+        pause_reason: Callable[[], str | None] | None = None,
     ) -> None:
         self._source = control_source
         self._driver = driver
         self._keep_awake = keep_awake
         self._pause_poll_s = pause_poll_s
         self._sleep = sleep
+        self._pause_reason = pause_reason
         self.pause_epoch = 0
+        self.last_pause_reason: str | None = None
 
     def poll(self) -> Literal["continue", "stop"]:
         signal = self._source()
         if signal != "pause":
             return "stop" if signal == "stop" else "continue"
         self.pause_epoch += 1
+        self.last_pause_reason = None
+        if self._pause_reason is not None:
+            try:
+                self.last_pause_reason = self._pause_reason()
+            except Exception:  # an unnamed pause is still a pause
+                logger.exception("pause_reason() failed while pausing for control")
         try:
             self._driver.pause()
         except Exception:  # a failed pause must not end the run from here

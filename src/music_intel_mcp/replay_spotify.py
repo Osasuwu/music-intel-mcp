@@ -327,6 +327,14 @@ def run_spotify_replay(
     preflight(account=account, fetch_account_id=fetch_account_id, has_consent=has_consent)
     replay_driver = driver if own_tracks is None else OwnTrackRecordingDriver(driver, own_tracks)
 
+    def yield_to_others() -> ControlSignal:
+        # Both sources are called on every poll, so each keeps its own quiet
+        # timer current; the account throttles its own Web API reads.
+        signals = (driver.account(), guards() if guards is not None else "continue")
+        if "stop" in signals:
+            return "stop"
+        return "pause" if "pause" in signals else "continue"
+
     def duration(track: TrackRef) -> float:
         # Called outside the capture attempt, so a failure here would end the
         # run: fall back to the full window, which the capture caps anyway.
@@ -366,7 +374,10 @@ def run_spotify_replay(
         account=account,
         ledger_path=replay_ledger_path(store),
         capture_route="per_app_output",
-        control_source=consent_gated(has_consent, guards),
+        control_source=consent_gated(has_consent, yield_to_others),
+        # Read right after the source said pause: the account's reason when
+        # it was the account that paused, else None (a guard's organic yield).
+        pause_reason=lambda: driver.account.reason,
         retryable_play_failure=is_retryable_play_failure,
         **kwargs,
     )
