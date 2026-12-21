@@ -504,3 +504,55 @@ def test_automated_playback_stops_early_when_nothing_to_play(tmp_path, capsys, m
 
     assert rc == 0
     assert "nothing to play" in capsys.readouterr().out
+
+
+def test_automated_playback_refuses_a_device_name_two_devices_share(tmp_path, capsys, monkeypatch):
+    # #325: two web players of one name; neither may be guessed.
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _write_token(tmp_path)
+    UserStore(root=tmp_path).grant_automated_playback_consent(
+        grantor="alice", granted_at="2026-01-01T00:00:00Z", scope="automated-playback"
+    )
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me/tracks").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "track": {
+                                "id": "fresh1",
+                                "name": "Fresh",
+                                "artists": [{"name": "Artist"}],
+                                "album": {"name": "Album"},
+                            }
+                        }
+                    ],
+                    "next": None,
+                },
+            )
+        )
+        router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {"id": "dev1", "name": "replay-browser"},
+                        {"id": "dev2", "name": "replay-browser"},
+                    ]
+                },
+            )
+        )
+        play = router.put("https://api.spotify.com/v1/me/player/play").mock(
+            return_value=httpx.Response(204)
+        )
+
+        rc = main(
+            ["automated-playback", "--data-dir", str(tmp_path), "--device-name", "replay-browser"]
+        )
+
+    assert rc == 3
+    assert not play.called
+    assert "dev1, dev2" in capsys.readouterr().out
+    assert UserStore(root=tmp_path).load_history() == []

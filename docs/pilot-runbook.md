@@ -13,7 +13,7 @@ Run through this before a participant starts (type A) or before importing their 
 
 - **Windows ≥ 2004.** Per-process WASAPI loopback capture (the mechanism behind `capture-spike` / `capture-loop` / `music-intel-desktop`) needs this build or newer. Check with `winver` or Settings → System → About → "OS build". Below 2004, capture cannot run at all — don't onboard until the participant updates.
 - **Desktop Spotify build, not the Microsoft Store package.** The collector's per-process capture has been built and exercised against the Win32 desktop installer only; if the participant has the Store version, have them install the desktop build from [spotify.com](https://www.spotify.com/download/) instead before their capture session.
-- **Replay browser ≠ daily browser.** Replay (below) runs the Spotify web player in a browser tab. It must be a different browser binary from whatever the participant normally browses in, because per-process loopback captures a whole process tree — a shared browser process would mix the participant's own listening into the replay capture (and vice versa). Pick one of `chrome`, `msedge`, `firefox`, `brave`, `opera`, `vivaldi` that they don't already use daily.
+- **Replay browser ≠ daily browser instance.** Replay (below) runs the Spotify web player in a browser tab. Per-process loopback captures a whole process tree, so a browser process the participant also listens in would mix their listening into the replay capture (and vice versa). With `replay-capture-spotify --launch` (#325) the replay runs in its own profile (`--user-data-dir` under `%LOCALAPPDATA%\music-intel\replay-browser\<browser>`), which is its own root process, so the participant's daily Chrome, Edge or Brave is fine. Without `--launch`, pick a browser binary they don't use daily, or pass that instance's root `--browser-pid`.
 - **Native loopback helper, handed over with its SHA-256.** Per-process capture runs through a compiled helper, `native\wasapi_loopback_helper\wasapi_loopback_helper.exe` (decision `b36dfd4b-2548-4d50-8c0b-edeb9d361a3a`). Building it needs the VS2022 C++ Build Tools, so the operator builds it once and hands the exe over; the participant does not build it.
 
   Operator, in their checkout:
@@ -34,7 +34,7 @@ Run through this before a participant starts (type A) or before importing their 
   `True` → run `scripts\setup_collector.ps1`. It finds the exe and skips the build (#278), so no C++ toolchain is needed. `False` → do not run setup or the exe: delete it and ask the operator for a fresh copy. Setup does not check the hash itself; this comparison is the only check.
 
   The helper binary is not published from CI (no GitHub Release asset, no workflow artifact) without the operator's explicit consent. Until that consent exists, the hand-over above is the only way a participant gets it.
-- **Dedicated replay account.** Replay never runs on the participant's own Spotify account or the operator's personal account — it runs on an account from the owner's family plan, used only for replay (decision `909d28fe-109d-4d5b-9460-86659897a322`). This keeps replay plays out of the participant's own listening history (a shared account would poison their next ESH export with replay events, and would train Spotify's recommender on the wrong signal) and off any account the operator uses personally.
+- **Dedicated replay account.** Replay never runs on the participant's own Spotify account or the operator's personal account — it runs on an account from the owner's family plan, used only for replay (decision `909d28fe-109d-4d5b-9460-86659897a322`). This keeps replay plays out of the participant's own listening history (a shared account would poison their next ESH export with replay events, and would train Spotify's recommender on the wrong signal) and off any account the operator uses personally. **Exception, for now (#325):** the owner's own replay runs on his own account until his family-plan replay account exists (see the ToS section below); replay then yields to his listening, and his ESH export carries replay plays until #329 drops them by the replay ledger.
 - **Consent file with grantor.** Before running `automated-playback` against a participant's queue, record consent:
 
   ```powershell
@@ -43,7 +43,18 @@ Run through this before a participant starts (type A) or before importing their 
 
   `--grantor` is required by the CLI when granting (it exits 2 without one). The stored consent file carries `{grantor, timestamp, scope}` — `--scope` defaults to `automated-playback`. Revoke at any time with `--revoke`, which stops any running automated-playback session immediately.
 
-  > **TODO (#281, #276):** the replay-capture pilot replaces `automated-playback` with `replay-capture-spotify`, granted with `--scope replay-capture` and checked against that scope exactly. The scope comparison shipped (#276): `automated-playback` now accepts only a grant whose scope is exactly `automated-playback`, so keep the default scope above; a `replay-capture` grant would block it. `replay-capture-spotify` is not in `music-intel --help` yet (#281); until it ships, `automated-playback` with the default scope is the command that exists; rewrite this step and the ToS section below when #281 merges (#282).
+  The replay-capture pilot uses `replay-capture-spotify` instead (next item), which accepts only a grant whose scope is exactly `replay-capture`; `automated-playback` accepts only exactly `automated-playback` (#276). Each command needs its own grant.
+- **Spotify replay run (#281, #325).** From the checkout, against the participant's data root:
+
+  1. **fpcalc on PATH.** `scripts\setup_collector.ps1` fetches it into `.scratch\tools`; add that directory to `PATH` for the shell that runs the replay.
+  2. **Consent for replay:** `music-intel automated-playback-consent --data-dir <root> --grant --grantor "<name>" --scope replay-capture`.
+  3. **Spotify login** for the replay account: `music-intel spotify-login --data-dir <root>` (the playback read and modify scopes come with it).
+  4. **The queue:** `music-intel replay-queue --data-dir <root>` writes `<root>\replay_queue.jsonl` and prints its coverage.
+  5. **Run:** `music-intel replay-capture-spotify --data-dir <root> --account <spotify user id> --launch`. `--launch` reuses or starts the replay browser on its own profile at `open.spotify.com` and waits up to `--device-wait` seconds (default 300) for its web player to appear on the account. On the first run of a fresh profile, log in to the replay account in that window within that time. `--account` is checked against `GET /me` before anything plays; a mismatch plays nothing.
+  6. **Silence the replay.** In Windows Settings → System → Sound → Volume mixer, set the replay browser's output device to an endpoint nobody listens to; capture is per-process and does not need it audible. Whether Windows keeps that per-app route across browser restarts is not verified yet: check it after the first restart.
+  7. **No other web player on the account.** Close any other `open.spotify.com` tab signed in to the replay account; its device name would match the replay's, and a run that finds two devices of that name exits 3 naming both ids. A tab already open there before the replay browser registers is not caught: the launcher would take its device for the replay's.
+  8. **While it runs.** Any playback on the account other than the replay (a phone, the desktop app), and any other media session playing on the PC, pauses the replay; it takes the account back once both have been quiet for `--quiet-resume` seconds (default 30). A track taken over twice in a row is journalled `play_failed` (`takeover_repeated`) and retried once later.
+  9. **Stop** with Ctrl+C, or `automated-playback-consent --data-dir <root> --revoke`, which stops the run at its next poll. Restart with `--resume` to skip tracks the replay journal already settles.
 - **Importer skip counts.** Every `import-*` subcommand prints a skip summary when it drops rows (e.g. `import-spotify` reports rows with no track URI; `import-account` reports podcast episodes/audiobooks it can't place). Read that line after every import — a surprisingly high skip count usually means the export directory has the wrong files in it.
 
 ## Day-0 ESH request
@@ -180,13 +191,14 @@ Judge the result and record it in memory (`~/.claude/projects/<project>/memory/d
 
 ## Spotify ToS exposure: automated playback
 
-Replay drives Spotify playback programmatically via the Web API (`automated-playback`), which sits close to Spotify's terms around automated/bot use of the service. This is a known, accepted risk for the pilot, mitigated by:
+Replay drives Spotify playback programmatically through the Web API (`replay-capture-spotify`, and the older `automated-playback`) and records what plays. Both sit close to Spotify's terms on automated use of the service and on recording its content: either can be grounds for suspending the account. This is a known, accepted risk for the pilot, mitigated by:
 
-- **Dedicated accounts only** — replay never runs on a participant's or the operator's own personal account (see onboarding checklist above), so a ToS action against a replay account has no effect on anyone's real listening history or subscription.
-- **Idle-only** — replay pauses whenever organic music is already playing on the node and only fills genuinely idle time; it is not a background process competing with real usage.
+- **Dedicated accounts for participants** — a participant's replay never runs on their own account (see the onboarding checklist above), so a ToS action against a replay account has no effect on anyone's real listening history or subscription.
+- **The owner's own account, for now (#325)** — the owner's replay runs on his own account until a family-plan replay account is set up. He accepts the exposure: a suspension would hit his own subscription and history. **End condition:** once the family-plan replay account exists, his replay moves to it (`--account` takes that account's id) and this exception ends.
+- **Real listening wins** — replay pauses while the owner's own listening is detected: another device playing on the account (the account yield, #325) or another media session playing on the PC (the SMTC yield, #280). It is not idle-only: it plays whenever it is started and nothing else is playing.
 - **Human pace** — replay advances at roughly real-time (one capture window per track, ~30 tracks/h at the 120 s window), not accelerated or scripted to blast through a queue; it looks like a slow, ordinary listening session, not a scraper.
 
-If a replay account gets flagged or restricted despite this, the mitigation is procedural, not technical: stop `automated-playback` for that account (`automated-playback-consent --revoke` also halts any running session immediately) and re-provision a fresh account from the family plan before resuming that participant's slice.
+If a replay account gets flagged or restricted despite this, the mitigation is procedural, not technical: stop replay for that account (`automated-playback-consent --revoke` makes a running `replay-capture-spotify` stop at its next poll) and re-provision a fresh account from the family plan before resuming that participant's slice.
 
 ## Purpose limitation
 

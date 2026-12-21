@@ -19,6 +19,7 @@ from music_intel_mcp.capture import AudioFrame
 from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier, InMemoryEmbeddingModel
 from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_capture import (
+    PlayYielded,
     journal_handled_track_ids,
     process_replay_queue,
     replay_journal_path,
@@ -96,8 +97,10 @@ class _Capture:
 
 class _Driver:
     """Track name prefix picks the behaviour: ``busy`` -> TrackSkipped,
-    ``boom`` -> RuntimeError from play, otherwise sets the capture mode named
-    by the prefix (``loud``/``quiet``/``short``/``rate``/``read_error``)."""
+    ``boom`` -> RuntimeError from play, ``yield`` -> PlayYielded on the
+    track's first play and a loud capture after, otherwise sets the capture
+    mode named by the prefix (``loud``/``quiet``/``short``/``rate``/
+    ``read_error``)."""
 
     def __init__(self, capture: _Capture, *, pause_error: bool = False) -> None:
         self.capture = capture
@@ -106,12 +109,17 @@ class _Driver:
         self.pauses = 0
 
     def play(self, track: TrackRef) -> None:
+        first = track.name not in self.played
         self.played.append(track.name)
         kind = track.name.split("-")[0]
         if kind == "busy":
             raise TrackSkipped("device busy")
         if kind == "boom":
             raise RuntimeError("player crashed")
+        if kind == "yield":
+            if first:
+                raise PlayYielded("account_busy")
+            kind = "loud"
         self.capture.mode = kind
 
     def pause(self) -> None:
@@ -197,6 +205,57 @@ def test_run_control_hides_pause_from_the_loops():
     assert sleeps == [2.0, 2.0]
 
 
+def test_each_pause_keeps_the_reason_it_started_with():
+    # #325: the account reads busy when the pause starts and quiet by the
+    # time it ends; the attempt it interrupted must still say why.
+    reason = {"now": "account_busy"}
+    script = ["pause", "pause", "continue", "pause", "continue"]
+
+    def source() -> str:
+        value = script.pop(0)
+        if value == "continue":
+            reason["now"] = None  # the account went quiet, the pause ends
+        return value
+
+    control = RunControl(
+        source,
+        driver=_Driver(_Capture()),
+        keep_awake=_KeepAwake(),
+        pause_poll_s=0.0,
+        sleep=lambda s: None,
+        pause_reason=lambda: reason["now"],
+    )
+
+    assert control.poll() == "continue"
+    assert control.last_pause_reason == "account_busy"
+    # A later pause for no named reason (a guard) does not inherit it.
+    assert control.poll() == "continue"
+    assert control.last_pause_reason is None
+
+
+def test_a_pause_whose_reason_cannot_be_read_still_pauses_and_names_no_stale_reason():
+    driver = _Driver(_Capture())
+    reasons = iter(["account_busy"])
+
+    def pause_reason() -> str:
+        return next(reasons)  # the second read raises StopIteration
+
+    control = RunControl(
+        _Source(["pause", "continue", "pause", "continue"]),
+        driver=driver,
+        keep_awake=_KeepAwake(),
+        pause_poll_s=0.0,
+        sleep=lambda s: None,
+        pause_reason=pause_reason,
+    )
+
+    assert control.poll() == "continue"
+    assert control.poll() == "continue"
+    assert control.pause_epoch == 2
+    assert driver.pauses == 2
+    assert control.last_pause_reason is None
+
+
 def test_a_stop_during_a_pause_comes_out_as_stop():
     control = RunControl(
         _Source(["pause", "stop"]),
@@ -237,6 +296,44 @@ def test_a_pause_mid_capture_yields_releases_keep_awake_and_requeues(tmp_path):
     assert [(e["outcome"], e["reason"]) for e in _journal(store) if e["outcome"] == "requeued"] == [
         ("requeued", "yielded")
     ]
+
+
+def test_a_pause_mid_capture_journals_the_reason_it_paused_for(tmp_path):
+    store = UserStore(root=tmp_path)
+    source = _Source(["continue", "continue", "pause", "continue"])
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=(capture := _Capture()),
+        driver=_Driver(capture),
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: "account_busy",
+    )
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "account_busy"), ("ok", None)]
+    yielded = [e for e in _journal(store) if e["outcome"] == "yielded"]
+    assert [e["reason"] for e in yielded] == ["account_busy"]
+
+
+def test_a_pause_with_no_named_reason_journals_the_organic_yield(tmp_path):
+    store = UserStore(root=tmp_path)
+    source = _Source(["continue", "continue", "pause", "continue"])
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=(capture := _Capture()),
+        driver=_Driver(capture),
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: None,
+    )
+
+    assert [(r.outcome, r.reason) for r in results][0] == ("yielded", "organic session playing")
 
 
 def test_a_stop_from_control_mid_capture_ends_the_attempt_and_the_run(tmp_path):
@@ -321,6 +418,99 @@ def test_a_stop_before_a_track_plays_nothing(tmp_path):
     assert _stop_line(store)["reason"] == "control_stop"
 
 
+# --- #325: the playback check near the end of the window ----------------- #
+
+
+class _CountingCapture(_Capture):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+
+    def read(self, duration_s: float) -> AudioFrame:
+        self.reads += 1
+        return super().read(duration_s)
+
+
+def test_a_capture_whose_playback_check_fails_is_discarded_and_yields(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    answers = ["takeover"]
+    checked: list[str] = []
+
+    def confirm(track: TrackRef) -> str | None:
+        checked.append(track.name)
+        return answers.pop(0) if answers else None
+
+    results = _run(store, [_t("loud")], capture=capture, driver=driver, confirm_playback=confirm)
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "takeover"), ("ok", None)]
+    assert checked == ["loud-0", "loud-0"]
+    assert [(e["outcome"], e["reason"]) for e in _journal(store)] == [
+        ("yielded", "takeover"),
+        ("requeued", "yielded"),
+        ("ok", None),
+        ("run_stopped", "queue_empty"),
+    ]
+    assert driver.pauses == 2
+
+
+@pytest.mark.parametrize(
+    ("duration", "max_window_s", "reads_at_check"),
+    [
+        # Whole track (10 s, inside the 120 s window): 5 s before its end,
+        # while it still plays -- at its end the player may already have
+        # stopped or moved on. 0.05 s per read: 5 s in = 100 reads.
+        (10.0, 120.0, 100),
+        # A track that exactly fills the window is still whole.
+        (10.0, 10.0, 100),
+        # Truncated (10 s track, 2 s window): the track plays past the
+        # window, so the check runs at the window's end, 40 reads in.
+        (10.0, 2.0, 40),
+    ],
+)
+def test_the_playback_check_runs_5_s_before_a_whole_track_ends_or_at_a_cut_windows_end(
+    tmp_path, duration, max_window_s, reads_at_check
+):
+    store = UserStore(root=tmp_path)
+    capture = _CountingCapture()
+    reads_at: list[int] = []
+
+    def confirm(track: TrackRef) -> str | None:
+        reads_at.append(capture.reads)
+        return None
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=capture,
+        driver=_Driver(capture),
+        confirm_playback=confirm,
+        duration=duration,
+        max_window_s=max_window_s,
+    )
+
+    assert [r.outcome for r in results] == ["ok"]
+    assert reads_at == [reads_at_check]
+
+
+def test_a_playback_check_that_raises_is_the_attempts_error(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+
+    def confirm(track: TrackRef) -> str | None:
+        raise ConnectionError("player endpoint down")
+
+    results = _run(
+        store, [_t("loud")], capture=capture, driver=_Driver(capture), confirm_playback=confirm
+    )
+
+    assert (results[0].outcome, results[0].reason) == (
+        "error",
+        "ConnectionError: player endpoint down",
+    )
+
+
 # --- AC2: five consecutive silent captures stop the run ------------------ #
 
 
@@ -383,6 +573,26 @@ def test_short_captures_count_as_non_silent_failures(tmp_path):
 
     assert [r.outcome for r in results] == ["short"] * 3
     assert _stop_line(store)["reason"] == "failure_streak"
+
+
+def test_a_play_that_yields_is_requeued_free_and_never_counts_as_a_failure(tmp_path):
+    """#325: the account busy with someone else's playback is a yield, not a
+    failure. More yields in a row than the failure limit leave the run going,
+    each is requeued without spending the track's requeue, and nothing is
+    paused for a play that never started (the pause would hit the owner)."""
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    queue = [_t("yield", i) for i in range(FAILURE_STREAK_LIMIT + 1)]
+
+    results = _run(store, queue, capture=capture, driver=driver, requeue_limit=0)
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "account_busy")] * 4 + [
+        ("ok", None)
+    ] * 4
+    assert [e["reason"] for e in _journal(store) if e["outcome"] == "requeued"] == ["yielded"] * 4
+    assert driver.pauses == 4  # the four ok captures; none for the yielded plays
+    assert _stop_line(store)["reason"] == "queue_empty"
 
 
 def test_an_ok_resets_the_failure_streak(tmp_path):
@@ -645,3 +855,137 @@ def test_a_failed_audibility_check_mid_capture_yields_and_requeues(tmp_path):
     outcomes = _run(store, [_t("loud")], capture=c, driver=driver, source=guards)
     assert [o.outcome for o in outcomes] == ["yielded", "ok"]
     assert driver.pauses >= 1
+
+
+# --- #325: a repeated takeover is a play failure -------------------------- #
+
+
+def _is_takeover(reason: str | None) -> bool:
+    return reason is not None and reason.startswith("takeover")
+
+
+def _is_repeated_takeover(reason: str | None) -> bool:
+    return reason is not None and reason.startswith("takeover_repeated")
+
+
+class _YieldingDriver(_Driver):
+    """``play`` raises ``PlayYielded`` with the next scripted reason for the
+    track's name (None: it plays loud). A script that runs out plays loud."""
+
+    def __init__(self, capture: _Capture, scripts: dict[str, list[str | None]]) -> None:
+        super().__init__(capture)
+        self.scripts = {name: list(reasons) for name, reasons in scripts.items()}
+
+    def play(self, track: TrackRef) -> None:
+        self.played.append(track.name)
+        script = self.scripts.get(track.name, [])
+        reason = script.pop(0) if script else None
+        if reason is not None:
+            raise PlayYielded(reason)
+        self.capture.mode = "loud"
+
+
+def _takeover_run(store, queue, driver, **kw):
+    return _run(
+        store,
+        queue,
+        capture=driver.capture,
+        driver=driver,
+        takeover_yield=_is_takeover,
+        retryable_play_failure=_is_repeated_takeover,
+        **kw,
+    )
+
+
+def test_a_second_takeover_of_the_same_track_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"loud-0": ["takeover"] * 10})
+
+    results = _takeover_run(store, [_t("loud")], driver)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+    ]
+    requeued = [e["reason"] for e in _journal(store) if e["outcome"] == "requeued"]
+    assert requeued == ["yielded", "play_failed"]
+
+
+def test_a_takeover_counts_per_track_and_other_tracks_play_between(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "takeover"]})
+
+    results = _takeover_run(store, [_t("abc"), _t("def")], driver)
+
+    assert [(r.track_id, r.outcome) for r in results] == [
+        ("mbid:M-abc-0", "yielded"),
+        ("mbid:M-def-0", "ok"),
+        ("mbid:M-abc-0", "play_failed"),
+        ("mbid:M-abc-0", "ok"),
+    ]
+
+
+def test_a_busy_yield_between_two_takeovers_resets_the_count(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "account_busy", "takeover"]})
+
+    results = _takeover_run(store, [_t("abc")], driver)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("yielded", "account_busy"),
+        ("yielded", "takeover"),
+        ("ok", None),
+    ]
+
+
+def test_without_a_takeover_predicate_every_takeover_stays_a_yield(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "takeover"]})
+
+    results = _run(store, [_t("abc")], capture=driver.capture, driver=driver)
+
+    assert [r.outcome for r in results] == ["yielded", "yielded", "ok"]
+
+
+def test_a_second_takeover_mid_capture_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    source = _Source(["continue", "continue", "pause", "continue"] * 2)
+
+    results = _takeover_run(
+        store,
+        [_t("loud")],
+        driver,
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: "takeover",
+    )
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("ok", None),
+    ]
+
+
+def test_a_second_failed_playback_check_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    answers = ["takeover: replay device paused", "takeover"]
+
+    def confirm(track: TrackRef) -> str | None:
+        return answers.pop(0) if answers else None
+
+    results = _takeover_run(store, [_t("loud")], driver, confirm_playback=confirm)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover: replay device paused"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("ok", None),
+    ]
+    assert driver.pauses == 3

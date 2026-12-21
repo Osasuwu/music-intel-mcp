@@ -320,6 +320,45 @@ def test_pause_calls_player_pause_endpoint():
     assert route.calls[0].request.headers["Authorization"] == f"Bearer {_BEARER}"
 
 
+def test_pause_addressed_to_a_device_names_it_in_the_request():
+    """#325: on a shared account an unaddressed pause stops the user's own
+    device; replay addresses its pause to the replay device."""
+    client = _client()
+    with respx.mock(assert_all_called=True) as router:
+        route = router.put(SPOTIFY_PLAYER_PAUSE_URL).mock(return_value=httpx.Response(204))
+        client.pause(device_id="dev-web")
+        client.pause()
+
+    assert route.calls[0].request.url.params["device_id"] == "dev-web"
+    assert "device_id" not in route.calls[1].request.url.params
+
+
+def test_playback_state_reads_device_and_both_uris_of_a_relinked_track():
+    client = _client()
+    body = {
+        "is_playing": True,
+        "device": {"id": "dev-web"},
+        "item": {"uri": "spotify:track:BBB", "linked_from": {"uri": "spotify:track:AAA"}},
+    }
+    with respx.mock(assert_all_called=True) as router:
+        route = router.get(SPOTIFY_PLAYER_URL).mock(return_value=httpx.Response(200, json=body))
+        state = client.playback_state()
+
+    assert route.calls[0].request.url.params["market"] == "from_token"
+    assert state.is_playing is True
+    assert state.device_id == "dev-web"
+    assert state.track_uris == frozenset({"spotify:track:AAA", "spotify:track:BBB"})
+
+
+def test_playback_state_of_a_quiet_account_plays_nothing_nowhere():
+    client = _client()
+    with respx.mock(assert_all_called=True) as router:
+        router.get(SPOTIFY_PLAYER_URL).mock(return_value=httpx.Response(204))
+        state = client.playback_state()
+
+    assert (state.is_playing, state.device_id, state.track_uris) == (False, None, frozenset())
+
+
 def test_track_duration_s_reads_duration_ms_from_tracks_endpoint():
     client = _client()
     with respx.mock(assert_all_called=True) as router:
@@ -329,3 +368,27 @@ def test_track_duration_s_reads_duration_ms_from_tracks_endpoint():
         duration = client.track_duration_s("spotify:track:AAA")
 
     assert duration == 210.0
+
+
+def test_resolve_device_id_refuses_a_name_two_devices_share():
+    # #325: a daily browser with an open.spotify.com tab registers under the
+    # same name as the replay browser's web player.
+    from music_intel_mcp.automated_playback import AmbiguousDeviceError
+
+    client = _client(device_id=None)
+    with respx.mock(assert_all_called=True) as router:
+        router.get(SPOTIFY_PLAYER_DEVICES_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {"id": "daily", "name": "Web Player (Chrome)"},
+                        {"id": "replay", "name": "Web Player (Chrome)"},
+                    ]
+                },
+            )
+        )
+        with pytest.raises(AmbiguousDeviceError, match="daily, replay"):
+            client.resolve_device_id("Web Player (Chrome)")
+
+    assert client.device_id is None

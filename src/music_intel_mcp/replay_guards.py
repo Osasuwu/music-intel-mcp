@@ -627,11 +627,13 @@ def build_replay_guards(
     browser_app_id: str,
     notifier: Notifier | None = None,
     own_tracks: ReplayOwnTracks | None = None,
+    quiet_resume_s: float = QUIET_RESUME_S,
 ) -> ReplayGuards:  # pragma: no cover - wires the Windows readers
     """The production guards for the replay browser named by its SMTC AUMID.
-    ``own_tracks`` is the log the replay's driver notes its tracks into (#310).
-    Every Windows read is bounded (#311), each on its own COM-initialised
-    worker thread."""
+    ``own_tracks`` is the log the replay's driver notes its tracks into (#310);
+    ``quiet_resume_s`` is how long the organic sessions must stay quiet before
+    the SMTC yield lets the replay resume (#325). Every Windows read is
+    bounded (#311), each on its own COM-initialised worker thread."""
     stem = _app_stem(browser_app_id)
 
     def bounded(read, name: str) -> BoundedReader:
@@ -644,6 +646,7 @@ def build_replay_guards(
             bounded(read_render_peaks, "render peaks"),
             browser_stem=stem,
             own_tracks=own_tracks,
+            quiet_resume_s=quiet_resume_s,
         ),
         journal_path=replay_guard_journal_path(store),
         notifier=notifier,

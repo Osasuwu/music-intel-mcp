@@ -1232,12 +1232,15 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
-    """#281: replay a ``replay-queue`` file on the dedicated Spotify account in
-    the replay browser's web-player tab, capturing each track by per-process
-    loopback on the per-app route (#275). Consent (scope ``replay-capture``)
-    and the account (``GET /me`` ``id`` against ``--account``) are checked
-    before anything plays; consent and the #280 guards are polled throughout.
-    Replay appends no listening events to ``history.jsonl``."""
+    """#281: replay a ``replay-queue`` file on the replay account (for now the
+    owner's own, #325) in the replay browser's web-player tab, capturing each
+    track by per-process loopback on the per-app route (#275). Consent (scope
+    ``replay-capture``) and the account (``GET /me`` ``id`` against
+    ``--account``) are checked before anything plays; consent, the #280
+    guards and the account's own playback are polled throughout, and the
+    owner's listening pauses the replay until the account has been quiet for
+    ``--quiet-resume`` seconds. Replay appends no listening events to
+    ``history.jsonl``."""
     from .replay_spotify import (
         REPLAY_CAPTURE_SCOPE,
         AccountMismatchError,
@@ -1301,14 +1304,27 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         print("replay-capture-spotify: nothing to replay")
         return 0
 
-    from .automated_playback import DeviceNotFoundError, SpotifyPlaybackClient
+    import shutil
+
+    if shutil.which("fpcalc") is None:
+        print(
+            "warning: fpcalc not on PATH — captures will carry no fingerprint; run "
+            "scripts/setup_collector.ps1 and add .scratch/tools to PATH"
+        )
+
+    from .automated_playback import (
+        AmbiguousDeviceError,
+        DeviceNotFoundError,
+        SpotifyPlaybackClient,
+    )
+    from .replay_launcher import default_device_name
+
+    device_name = args.device_name or default_device_name(args.browser_exe)
+    if device_name is None:
+        print(f"error: no known web-player device name for {args.browser_exe}; pass --device-name")
+        return 2
 
     client = SpotifyPlaybackClient(access_token=get_token)
-    try:
-        client.resolve_device_id(args.device_name)
-    except DeviceNotFoundError:
-        print(f"replay-capture-spotify: device '{args.device_name}' not found on the account")
-        return 3
 
     import psutil
 
@@ -1320,18 +1336,80 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         except psutil.Error:
             return None
 
-    if args.browser_pid is not None:
-        browser_pid = args.browser_pid
-    else:
-        try:
-            browser_pid = find_browser_root_pid(
-                args.browser_exe,
-                psutil.process_iter(["pid", "name", "ppid"]),
+    if args.launch:
+        from .replay_launcher import (
+            ReplayBrowserError,
+            ensure_replay_browser,
+            find_profile_root_pid,
+            replay_profile_dir,
+            resolve_browser_path,
+        )
+
+        if args.browser_path and Path(args.browser_path).name.lower() != args.browser_exe.lower():
+            # The profile and the default device name come from --browser-exe:
+            # a different binary would wait for a device that never appears.
+            print(
+                f"replay-capture-spotify: --browser-path {Path(args.browser_path).name} "
+                f"does not match --browser-exe {args.browser_exe}; pass both"
+            )
+            return 2
+        exe_path = resolve_browser_path(args.browser_path or args.browser_exe)
+        if exe_path is None:
+            print(f"replay-capture-spotify: {args.browser_exe} not found; pass --browser-path")
+            return 3
+        profile = (
+            Path(args.browser_profile)
+            if args.browser_profile
+            else replay_profile_dir(args.browser_exe)
+        )
+
+        def find_pid() -> int | None:
+            return find_profile_root_pid(
+                psutil.process_iter(["pid", "name", "ppid", "cmdline"]),
+                exe_name=exe_path.name,
+                profile_dir=profile,
                 parent_name=parent_name,
             )
-        except LookupError as exc:
+
+        def find_device() -> str | None:
+            try:
+                return client.resolve_device_id(device_name)
+            except DeviceNotFoundError:
+                return None
+
+        try:
+            browser = ensure_replay_browser(
+                exe_path=exe_path,
+                profile_dir=profile,
+                find_pid=find_pid,
+                find_device=find_device,
+                device_wait_s=args.device_wait,
+            )
+        except (ReplayBrowserError, LookupError) as exc:
             print(f"replay-capture-spotify: {exc}")
             return 3
+        browser_pid = browser.pid
+    else:
+        try:
+            client.resolve_device_id(device_name)
+        except DeviceNotFoundError:
+            print(f"replay-capture-spotify: device '{device_name}' not found on the account")
+            return 3
+        except AmbiguousDeviceError as exc:
+            print(f"replay-capture-spotify: {exc}")
+            return 3
+        if args.browser_pid is not None:
+            browser_pid = args.browser_pid
+        else:
+            try:
+                browser_pid = find_browser_root_pid(
+                    args.browser_exe,
+                    psutil.process_iter(["pid", "name", "ppid"]),
+                    parent_name=parent_name,
+                )
+            except LookupError as exc:
+                print(f"replay-capture-spotify: {exc}")
+                return 3
 
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
@@ -1347,11 +1425,17 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         account=args.account,
         fetch_account_id=fetch_account_id,
         has_consent=has_consent,
-        driver=SpotifyReplayDriver(client, device_name=args.device_name),
+        driver=SpotifyReplayDriver(
+            client, device_name=device_name, quiet_resume_s=args.quiet_resume
+        ),
         own_tracks=own_tracks,
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
         guards=build_replay_guards(
-            store, browser_app_id=args.browser_app_id, notifier=notifier, own_tracks=own_tracks
+            store,
+            browser_app_id=args.browser_app_id,
+            notifier=notifier,
+            own_tracks=own_tracks,
+            quiet_resume_s=args.quiet_resume,
         ),
         capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
         store=store,
@@ -1669,6 +1753,7 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         return 2
 
     from .automated_playback import (
+        AmbiguousDeviceError,
         DeviceNotFoundError,
         SpotifyPlaybackClient,
         TrackSkipped,
@@ -1704,6 +1789,9 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         playback_client.resolve_device_id(args.device_name)
     except DeviceNotFoundError:
         print(f"automated playback: device '{args.device_name}' not found")
+        return 3
+    except AmbiguousDeviceError as exc:
+        print(f"automated playback: {exc}")
         return 3
 
     def on_play(track) -> None:
@@ -2276,7 +2364,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_replay_capture_spotify = sub.add_parser(
         "replay-capture-spotify",
-        help="#281: replay a replay-queue file on the dedicated Spotify account in the "
+        help="#281: replay a replay-queue file on the replay Spotify account in the "
         "replay browser and capture each track by per-process loopback (per-app route)",
     )
     p_replay_capture_spotify.add_argument(
@@ -2287,14 +2375,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay_capture_spotify.add_argument(
         "--account",
         required=True,
-        help="Spotify user id of the dedicated replay account; compared with GET /me "
+        help="Spotify user id of the replay account (for now the owner's own, #325); "
+        "compared with GET /me "
         "before the first play, and a mismatch plays nothing",
     )
     p_replay_capture_spotify.add_argument(
         "--device-name",
-        required=True,
-        help="exact Spotify device name of the replay browser's web-player tab, "
-        "e.g. 'Web Player (Chrome)'",
+        default=None,
+        help="exact Spotify device name of the replay browser's web-player tab "
+        "(default: 'Web Player (Chrome)' for chrome.exe; required for other browsers)",
     )
     p_replay_capture_spotify.add_argument(
         "--queue-file",
@@ -2307,15 +2396,45 @@ def build_parser() -> argparse.ArgumentParser:
         dest="browser_exe",
         default="chrome.exe",
         help="executable of the replay browser, whose root process is captured "
-        "(default: chrome.exe); must not be a browser the participant listens in",
+        "(default: chrome.exe); without --launch it must not be an instance the "
+        "participant listens in (--launch starts its own profile's instance)",
     )
-    p_replay_capture_spotify.add_argument(
+    launch_or_pid = p_replay_capture_spotify.add_mutually_exclusive_group()
+    launch_or_pid.add_argument(
+        "--launch",
+        action="store_true",
+        help="#325: reuse or start the replay browser on its own profile at "
+        "open.spotify.com, wait for its web player, and capture that instance",
+    )
+    launch_or_pid.add_argument(
         "--browser-pid",
         dest="browser_pid",
         type=int,
         default=None,
         help="root pid of the replay browser to capture, when several instances "
         "of --browser-exe run (overrides the lookup)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--browser-path",
+        dest="browser_path",
+        default=None,
+        help="with --launch: the browser executable to start (default: found from "
+        "--browser-exe via the App Paths registration or PATH)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--browser-profile",
+        dest="browser_profile",
+        default=None,
+        help="with --launch: the replay profile directory (default: "
+        "%%LOCALAPPDATA%%/music-intel/replay-browser/<browser>)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--device-wait",
+        dest="device_wait",
+        type=float,
+        default=300.0,
+        help="with --launch: seconds to wait for the web player to appear on the "
+        "account, a Spotify login included (default: 300)",
     )
     p_replay_capture_spotify.add_argument(
         "--browser-app-id",
@@ -2327,6 +2446,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         action="store_true",
         help="skip tracks the replay journal already settles (#277)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--quiet-resume",
+        dest="quiet_resume",
+        type=float,
+        default=30.0,
+        help="#325: seconds the account and the other players must stay quiet "
+        "after a yield before the replay takes the account back (default: 30)",
     )
     p_replay_capture_spotify.set_defaults(func=_cmd_replay_capture_spotify)
 

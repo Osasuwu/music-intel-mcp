@@ -4,14 +4,24 @@ Pieces the ``replay-capture-spotify`` command wires together:
 
 - :class:`SpotifyReplayDriver` -- the :class:`~music_intel_mcp.replay_capture.
   ReplayDriver` over :class:`~music_intel_mcp.automated_playback.
-  SpotifyPlaybackClient`. Before every play it checks that the account is
-  not busy; a 404 from the player re-resolves the device. Every refused play
-  is a :class:`~music_intel_mcp.automated_playback.TrackSkipped`, which the
+  SpotifyPlaybackClient`. A busy account at play time is a yield, not a
+  failure (#325: replay shares the owner's account); a 404 from the player
+  re-resolves the device. Every other refused play is a
+  :class:`~music_intel_mcp.automated_playback.TrackSkipped`, which the
   capture journals as ``play_failed``; the queue requeues it once only when
-  :func:`is_retryable_play_failure` (a stale-device 404, a busy account).
+  :func:`is_retryable_play_failure` (a stale-device 404, a repeated
+  takeover). Near the end of each window it confirms the replay device
+  still plays the track; a miss is a takeover (:func:`is_takeover`), and a
+  track taken over twice in a row is a play failure.
+- :class:`AccountYield` -- polls the account's playback (every
+  :data:`ACCOUNT_POLL_S`) and pauses the run while something other than the
+  replay plays on it, resuming after the account has been quiet for
+  ``quiet_resume_s`` (``--quiet-resume``).
 - :func:`consent_gated` -- the run-control source: ``stop`` once the
   ``replay-capture`` consent is gone or unreadable, else the guards' signal
-  (#280). Run control polls it before every track and every capture read.
+  (#280), which :func:`run_spotify_replay` combines with the account's
+  (:class:`AccountYield`). Run control polls it before every track and
+  every capture read.
 - :func:`run_spotify_replay` -- checks the consent and the account (``GET /me``
   ``id`` against ``--account``) before anything plays, then hands the queue
   to :func:`~music_intel_mcp.replay_capture.process_replay_queue` with the
@@ -28,14 +38,22 @@ Pieces the ``replay-capture-spotify`` command wires together:
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from .automated_playback import DeviceNotFoundError, SpotifyPlayRejected, TrackSkipped
+from .automated_playback import (
+    DeviceNotFoundError,
+    PlaybackState,
+    SpotifyPlayRejected,
+    TrackSkipped,
+)
 from .models import TrackRef
 from .replay_capture import (
     DEFAULT_REPLAY_WINDOW_S,
+    TAKEOVER_REPEATED,
+    PlayYielded,
     ReplayCaptureOutcome,
     _journal,
     process_replay_queue,
@@ -43,8 +61,8 @@ from .replay_capture import (
     replay_ledger_path,
 )
 from .replay_control import ControlSignal
-from .replay_guards import OwnTrackRecordingDriver, ReplayOwnTracks
-from .shared_store import canonical_track_id
+from .replay_guards import QUIET_RESUME_S, OwnTrackRecordingDriver, ReplayOwnTracks
+from .shared_store import canonical_track_id, spotify_track_uri
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +86,46 @@ class AccountMismatchError(RuntimeError):
 
 
 MISSING_SPOTIFY_ID = "missing_spotify_id"
-_RETRYABLE_PREFIXES = ("http_404", "account_busy")
+_RETRYABLE_PREFIXES = ("http_404", TAKEOVER_REPEATED)
+
+ACCOUNT_POLL_S = 30.0
+"""How often the run control reads the account's playback state (#325): a
+slower poll than the guards', as each read is a Web API call."""
+
+ACCOUNT_BUSY = "account_busy"
+"""Yield reason: the account plays on a device that is not the replay's, or
+on the replay's device while the run is paused for the owner."""
+
+ACCOUNT_UNREADABLE = "account_state_unreadable"
+"""Yield reason: the playback state could not be read. Not knowing who plays
+is treated as someone playing (grill #325, S1)."""
+
+TAKEOVER = "takeover"
+"""Yield reason prefix: the replay's own device plays something replay did
+not ask for, so someone took it over."""
+
+DEVICE_PAUSED = f"{TAKEOVER}: replay device paused"
+"""End-of-window yield reason: the replay's device is active but paused."""
+
+DEVICE_INACTIVE = f"{TAKEOVER}: replay device not active"
+"""End-of-window yield reason: nothing plays, and the active device (if any)
+is not the replay's."""
+
+
+def is_takeover(reason: str | None) -> bool:
+    """A yield because someone took the replay's own device over
+    (:data:`TAKEOVER` and its sub-reasons), not because the account is busy
+    elsewhere or unreadable (#325)."""
+    return reason is not None and (reason == TAKEOVER or reason.startswith(f"{TAKEOVER}:"))
 
 
 def is_retryable_play_failure(reason: str | None) -> bool:
     """A refused play worth one more try: a 404 from a stale device (the
-    driver has re-resolved it) or a busy account. A 403, a missing id or any
-    other refusal will fail the same way again."""
+    driver has re-resolved it), or a track taken over twice in a row
+    (:data:`~music_intel_mcp.replay_capture.TAKEOVER_REPEATED`, #325), which
+    gets its one requeue like any failure. A 403, a missing id or any other
+    refusal will fail the same way again. A busy account is no refusal: the
+    driver yields (:class:`~music_intel_mcp.replay_capture.PlayYielded`)."""
     return reason is not None and reason.startswith(_RETRYABLE_PREFIXES)
 
 
@@ -84,32 +135,169 @@ class PlaybackClient(Protocol):
     @property
     def device_id(self) -> str | None: ...
 
-    def account_is_busy(self, *, ignore_device_id: str | None = None) -> bool: ...
+    def playback_state(self) -> PlaybackState: ...
 
     def play(self, track_id: str) -> None: ...
 
-    def pause(self) -> None: ...
+    def pause(self, *, device_id: str | None = None) -> None: ...
 
     def resolve_device_id(self, device_name: str) -> str: ...
 
 
+class AccountYield:
+    """Whether someone other than the replay is using the playback account
+    (#325): the run shares the owner's Spotify account, and the owner's own
+    listening always wins.
+
+    :meth:`refresh` reads the playback state and sets :attr:`reason` (None
+    when the account is quiet): playing on another device or with no device
+    is :data:`ACCOUNT_BUSY`, an unreadable state :data:`ACCOUNT_UNREADABLE`,
+    and the replay's own device playing a uri outside the one replay last
+    asked for (:meth:`expect`) :data:`TAKEOVER`. The replay's device still on
+    that last track is the replay's own lag, not someone else.
+
+    Called, it is a run-control source: it reads at most every ``poll_s``,
+    answers ``pause`` once a reason appears, and stays paused until the
+    account has read quiet for ``quiet_resume_s`` -- while paused, the
+    replay's own device playing anything is the owner's (they picked the web
+    player), so it reads busy."""
+
+    def __init__(
+        self,
+        read_state: Callable[[], PlaybackState],
+        *,
+        device_id: Callable[[], str | None],
+        quiet_resume_s: float = QUIET_RESUME_S,
+        poll_s: float = ACCOUNT_POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._read_state = read_state
+        self._device_id = device_id
+        self._quiet_resume_s = quiet_resume_s
+        self._poll_s = poll_s
+        self._clock = clock
+        self._expected: frozenset[str] = frozenset()
+        self._paused = False
+        self._last_read: float | None = None
+        self._quiet_since: float | None = None
+        self.reason: str | None = None
+
+    def expect(self, uris: Iterable[str]) -> None:
+        """The uris the replay's device is about to play."""
+        self._expected = frozenset(uris)
+
+    def refresh(self) -> PlaybackState | None:
+        """Read the state now; None when it could not be read."""
+        now = self._clock()
+        self._last_read = now
+        try:
+            state = self._read_state()
+        except Exception as exc:
+            logger.warning("playback state unreadable: %s: %s", type(exc).__name__, exc)
+            self.reason = ACCOUNT_UNREADABLE
+            self._quiet_since = None
+            return None
+        self.reason = self._classify(state)
+        if self.reason is not None:
+            self._quiet_since = None
+        elif self._quiet_since is None:
+            self._quiet_since = now
+        return state
+
+    def _classify(self, state: PlaybackState) -> str | None:
+        if not state.is_playing:
+            return None
+        ours = self._device_id()
+        if state.device_id is None or state.device_id != ours or self._paused:
+            return ACCOUNT_BUSY
+        if not self._expected or state.track_uris.isdisjoint(self._expected):
+            # Before the run's first play nothing is ours: whatever plays on
+            # the replay device was picked by someone else (#325).
+            return TAKEOVER
+        return None
+
+    def confirm(self, uri: str) -> str | None:
+        """Whether the replay's device is the active one and still playing
+        ``uri`` (the item's uri or its ``linked_from``), read now: None, or
+        the reason the capture under way must be discarded (#325). The answer
+        becomes :attr:`reason`, so a failed check pauses the run at its next
+        poll until the account has read quiet for ``quiet_resume_s``, counted
+        from the first quiet read after it."""
+        state = self.refresh()
+        if state is None:
+            return self.reason
+        if state.device_id != self._device_id():
+            reason = ACCOUNT_BUSY if state.is_playing else DEVICE_INACTIVE
+        elif not state.is_playing:
+            reason = DEVICE_PAUSED
+        elif uri not in state.track_uris:
+            reason = TAKEOVER
+        else:
+            reason = None
+        self.reason = reason
+        if reason is not None:
+            self._quiet_since = None
+        return reason
+
+    def __call__(self) -> ControlSignal:
+        now = self._clock()
+        if self._last_read is None or now - self._last_read >= self._poll_s:
+            self.refresh()
+        if not self._paused:
+            if self.reason is None:
+                return "continue"
+            self._paused = True
+            return "pause"
+        if (
+            self.reason is None
+            and self._quiet_since is not None
+            and now - self._quiet_since >= self._quiet_resume_s
+        ):
+            self._paused = False
+            return "continue"
+        return "pause"
+
+
 class SpotifyReplayDriver:
     """``ReplayDriver`` over the Spotify player, bound to one named device
-    (the web-player tab in the replay browser, decision ``12681cbc``)."""
+    (the web-player tab in the replay browser, decision ``12681cbc``).
+    :attr:`account` is its :class:`AccountYield`: a play is refused with
+    :class:`~music_intel_mcp.replay_capture.PlayYielded` while someone else
+    uses the account."""
 
-    def __init__(self, client: PlaybackClient, *, device_name: str) -> None:
+    def __init__(
+        self,
+        client: PlaybackClient,
+        *,
+        device_name: str,
+        quiet_resume_s: float = QUIET_RESUME_S,
+        account_poll_s: float = ACCOUNT_POLL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._client = client
         self._device_name = device_name
+        self.account = AccountYield(
+            client.playback_state,
+            device_id=lambda: client.device_id,
+            quiet_resume_s=quiet_resume_s,
+            poll_s=account_poll_s,
+            clock=clock,
+        )
 
     def play(self, track: TrackRef) -> None:
         if track.spotify_id is None:
             raise TrackSkipped(MISSING_SPOTIFY_ID)
-        # Our own device still playing (a lagging or failed pause of the last
-        # track) is not someone else using the account.
-        if self._client.account_is_busy(ignore_device_id=self._client.device_id):
-            raise TrackSkipped("account_busy")
+        self.account.refresh()
+        if self.account.reason is not None:
+            # Before the play nothing of this track is playing, so a takeover
+            # found now did not take this track over: it is the account being
+            # busy, a pure yield that marks no track (#325, decision 6).
+            reason = self.account.reason
+            raise PlayYielded(ACCOUNT_BUSY if reason == TAKEOVER else reason)
+        uri = f"spotify:{track.spotify_id}"
+        self.account.expect({spotify_track_uri(uri)})
         try:
-            self._client.play(f"spotify:{track.spotify_id}")
+            self._client.play(uri)
         except SpotifyPlayRejected as exc:
             reason = f"http_{exc.status_code}"
             if exc.status_code == 404:
@@ -123,8 +311,26 @@ class SpotifyReplayDriver:
                     reason += f"; device re-resolve failed: {type(resolve_exc).__name__}"
             raise TrackSkipped(reason) from exc
 
+    def confirm_playback(self, track: TrackRef) -> str | None:
+        """The end-of-window check (#325, :meth:`AccountYield.confirm`) for
+        ``track``, which :meth:`play` has started; None keeps the capture."""
+        return self.account.confirm(spotify_track_uri(f"spotify:{track.spotify_id}"))
+
     def pause(self) -> None:
-        self._client.pause()
+        """Pause the replay's own device, and only when a fresh state read
+        shows it playing (#325). The account is shared with the owner: an
+        unaddressed pause, or one sent on a stale read, would stop the
+        owner's playback on whatever device he moved to. A failed read sends
+        nothing."""
+        ours = self._client.device_id
+        try:
+            state = self._client.playback_state()
+        except Exception as exc:
+            logger.warning("pause skipped, playback state unreadable: %s", type(exc).__name__)
+            return
+        if ours is None or not state.is_playing or state.device_id != ours:
+            return
+        self._client.pause(device_id=ours)
 
 
 def consent_gated(
@@ -182,6 +388,14 @@ def run_spotify_replay(
     preflight(account=account, fetch_account_id=fetch_account_id, has_consent=has_consent)
     replay_driver = driver if own_tracks is None else OwnTrackRecordingDriver(driver, own_tracks)
 
+    def yield_to_others() -> ControlSignal:
+        # Both sources are called on every poll, so each keeps its own quiet
+        # timer current; the account throttles its own Web API reads.
+        signals = (driver.account(), guards() if guards is not None else "continue")
+        if "stop" in signals:
+            return "stop"
+        return "pause" if "pause" in signals else "continue"
+
     def duration(track: TrackRef) -> float:
         # Called outside the capture attempt, so a failure here would end the
         # run: fall back to the full window, which the capture caps anyway.
@@ -221,8 +435,13 @@ def run_spotify_replay(
         account=account,
         ledger_path=replay_ledger_path(store),
         capture_route="per_app_output",
-        control_source=consent_gated(has_consent, guards),
+        control_source=consent_gated(has_consent, yield_to_others),
+        # Read right after the source said pause: the account's reason when
+        # it was the account that paused, else None (a guard's organic yield).
+        pause_reason=lambda: driver.account.reason,
+        confirm_playback=driver.confirm_playback,
         retryable_play_failure=is_retryable_play_failure,
+        takeover_yield=is_takeover,
         **kwargs,
     )
 

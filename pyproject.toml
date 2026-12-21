@@ -75,6 +75,11 @@ dev = [
   # every CI run while onnxruntime lived only in onnx-bench (#229). The
   # real-inference benchmark itself still needs the onnx-bench extra.
   "onnxruntime>=1.17",
+  # #325's replay-capture-spotify CLI tests reach the command's `import psutil`
+  # (cli.py; the launcher and capture are stubbed, no real process is read).
+  # psutil lived only in the live-capture/onnx-bench extras, so CI's dev install
+  # failed on the import. Cross-platform and small.
+  "psutil>=5.9",
 ]
 # Production shared-metadata store. Network-only (SupabaseSharedStore); CI uses
 # the in-memory store, so this stays out of the default/dev install.

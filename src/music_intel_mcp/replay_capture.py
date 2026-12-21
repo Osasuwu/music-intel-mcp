@@ -35,8 +35,10 @@ Record contract (#276, grill 2026-11-03):
 - **Ledger.** With ``ledger_path`` set, every play attempt appends one
   :class:`ReplayLedgerEntry` -- every outcome, ``play_failed`` and ``yielded``
   included -- and an empty ``account`` is refused before capture starts. The
-  ledger audits the dedicated replay account's windows; it is not applied to a
-  participant's own history export.
+  ledger audits the replay account's windows; it is not applied to a
+  participant's own history export. While replay runs on the owner's own
+  account (#325), that account's export holds replay plays too; dropping them
+  by the ledger is #329.
 - **Capture route.** ``capture_route`` (:data:`CaptureRoute`) is required. It
   goes on the per-user analysis record (the root record) and on the ``ok``
   journal entry; a pool record gains no field (pool records stay
@@ -115,6 +117,9 @@ RMS_SILENCE_THRESHOLD = 0.01
 DEFAULT_REPLAY_WINDOW_S = 120.0
 SILENCE_POLL_INTERVAL_S = 0.5
 MAX_SILENCE_WAIT_S = 20.0  # #275: 11.3 s start observed live; a cold tab start is slower still
+CONFIRM_LEAD_S = 5.0
+"""How long before the end of a whole-track window the playback check runs
+(#325): at the very end the player may already have stopped or moved on."""
 
 ReplayOutcome = Literal[
     "ok",
@@ -137,6 +142,13 @@ CAPTURE_ROUTES: tuple[str, ...] = get_args(CaptureRoute)
 RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
 """``(pcm, sample_rate) -> (raw chromaprint array, duration_s)``, the shape of
 :func:`~music_intel_mcp.chromaprint_fpcalc.compute_raw_fingerprint`."""
+
+
+class PlayYielded(Exception):
+    """Raised by a driver's ``play`` when the track was not played because
+    someone else is using the playback account (#325). The message is the
+    reason. Unlike :class:`~music_intel_mcp.automated_playback.TrackSkipped`
+    it is no failure of the track."""
 
 
 @runtime_checkable
@@ -167,10 +179,11 @@ class ReplayJournalEntry(BaseModel):
 
 class ReplayLedgerEntry(BaseModel):
     """One JSONL line per replay *play attempt* (#276, grill 2026-11-03 D3b;
-    was one per loop invocation under #167 AC1). It audits the dedicated
-    replay account's windows; an entry without an account is refused. Not
-    applied to participants' history exports any more (D3: with a dedicated
-    account every export row is organic listening)."""
+    was one per loop invocation under #167 AC1). It audits the replay
+    account's windows; an entry without an account is refused. Not applied to
+    participants' history exports any more (D3: with a dedicated account
+    every export row is organic listening). While replay runs on the owner's
+    own account (#325) that does not hold for his export; #329 tracks it."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -302,6 +315,10 @@ def _journal(
 
 _YIELD_REASON = "organic session playing"
 _STOP_REASON = "control stop"
+TAKEOVER_REPEATED = "takeover_repeated"
+"""Reason prefix of the ``play_failed`` a track's second takeover in a row
+ends with (#325): the owner took it back twice, so it spends its one
+requeue and counts toward the failure streak instead of yielding again."""
 RUN_TRACK_ID = "__run__"
 """``track_id`` of the one journal line a run writes when it ends (#279)."""
 
@@ -350,6 +367,8 @@ def run_replay_capture(
     raw_fingerprint_fn: RawFingerprintFn = compute_raw_fingerprint,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     capture_route: CaptureRoute,
+    confirm_playback: Callable[[TrackRef], str | None] | None = None,
+    repeated_takeover: Callable[[str], bool] | None = None,
 ) -> ReplayCaptureOutcome:
     """Run one replay capture attempt for ``track`` (already resolved by the
     caller's queue selection — no identity resolution happens here).
@@ -367,6 +386,18 @@ def run_replay_capture(
     the capture (inference, the analysis write, the window-pair probe line,
     ``on_capture_analyzed``): an ``Exception`` there is that track's ``error``.
     ``KeyboardInterrupt`` propagates after the same cleanup.
+
+    ``confirm_playback`` (#325), when given, is asked once per capture
+    whether ``track`` still plays where it should: :data:`CONFIRM_LEAD_S`
+    before the end of a window that holds the whole track, at the end of one
+    that cuts it. A reason ends the attempt ``yielded`` with that reason and
+    the buffer discarded; an exception from it is the attempt's ``error``.
+
+    ``repeated_takeover`` (#325), when given, turns a yield whose reason it
+    accepts into ``play_failed`` with reason ``takeover_repeated: <reason>``,
+    on every yield path: the play refused, a pause mid-capture, the
+    playback check. The queue passes it only for a track already taken
+    over on its previous attempt.
 
     An accepted capture is fingerprinted with ``raw_fingerprint_fn`` right
     after its analysis is written (#270); the sidecar goes through
@@ -437,20 +468,44 @@ def run_replay_capture(
         except Exception:
             logger.exception("driver.pause() failed on the capture's own path")
 
-    def _interrupted() -> ReplayOutcome | None:
-        """Poll ``control`` before a read: ``stopped``, ``yielded`` or None."""
+    def _yielded(reason: str) -> ReplayCaptureOutcome:
+        if repeated_takeover is not None and repeated_takeover(reason):
+            return _finish("play_failed", reason=f"{TAKEOVER_REPEATED}: {reason}")
+        return _finish("yielded", reason=reason)
+
+    def _interrupted() -> ReplayCaptureOutcome | None:
+        """Poll ``control`` before a read: the finished ``stopped`` or
+        ``yielded`` attempt, or None to go on reading. A yield carries the
+        reason its pause began with (#325), else the organic-session one."""
         nonlocal paused
         if control is None:
             return None
         if control.poll() == "stop":
             _pause()
-            return "stopped"
+            return _finish("stopped", reason=_STOP_REASON)
         if control.pause_epoch != epoch0:
             paused = True  # RunControl paused the driver when the pause began
-            return "yielded"
+            return _yielded(control.last_pause_reason or _YIELD_REASON)
         return None
 
+    check_pending = confirm_playback is not None
+
+    def _unconfirmed(captured: int) -> ReplayCaptureOutcome | None:
+        """Once ``captured`` samples reach ``check_samples``, ask
+        ``confirm_playback`` once whether the track still plays where it
+        should (#325): a reason discards the buffer and ends the attempt
+        ``yielded``; the ``finally`` pauses the replay device."""
+        nonlocal check_pending
+        if not check_pending or captured < check_samples:
+            return None
+        check_pending = False
+        reason = confirm_playback(track)
+        if reason is None:
+            return None
+        return _yielded(reason)
+
     sink: RingBufferSink | None = None
+    check_samples = 0
     try:
         capture.start()
         keep_awake.acquire()
@@ -460,11 +515,16 @@ def run_replay_capture(
         except TrackSkipped as exc:
             playing = False
             return _finish("play_failed", reason=str(exc) or "play failed")
+        except PlayYielded as exc:
+            # Nothing of ours plays, so nothing is paused: a pause now would
+            # land on whoever holds the account (#325).
+            playing = False
+            return _yielded(str(exc) or _YIELD_REASON)
 
         waited = 0.0
         while waited < max_silence_wait_s:
-            if (stop := _interrupted()) is not None:
-                return _finish(stop, reason=_STOP_REASON if stop == "stopped" else _YIELD_REASON)
+            if (done := _interrupted()) is not None:
+                return done
             frame = capture.read(poll_interval_s)
             if expected_sample_rate is not None and frame.sample_rate != expected_sample_rate:
                 _pause()
@@ -474,6 +534,11 @@ def run_replay_capture(
                 )
             if _rms(frame.samples) >= rms_threshold:
                 window_samples = _window_samples(window_len, frame.sample_rate)
+                # A track cut by the window plays on past it: check at the
+                # end. A whole track may have stopped by then: check earlier.
+                check_samples = window_samples
+                if duration_s <= max_window_s:
+                    check_samples -= round(CONFIRM_LEAD_S * frame.sample_rate)
                 # Room for the window plus the read that crosses it: the ring
                 # must not evict here, or its total hovers just under a window
                 # that the read size does not divide and the loop never ends
@@ -493,12 +558,16 @@ def run_replay_capture(
             return _finish("silent", reason="no signal above threshold before max wait")
 
         while sink.total_samples < window_samples:
-            if (stop := _interrupted()) is not None:
-                return _finish(stop, reason=_STOP_REASON if stop == "stopped" else _YIELD_REASON)
+            if (done := _interrupted()) is not None:
+                return done
+            if (done := _unconfirmed(sink.total_samples)) is not None:
+                return done
             frame = capture.read(poll_interval_s)
             if frame.samples.shape[0] == 0:
                 break
             sink.write(frame)
+        if (done := _unconfirmed(sink.total_samples)) is not None:
+            return done
 
         _pause()
     except Exception as exc:  # #279 AC4: never escapes the run; BaseException does
@@ -605,6 +674,8 @@ def process_replay_queue(
     sleep: Callable[[float], None] = time.sleep,
     notifier: Notifier | None = None,
     retryable_play_failure: Callable[[str | None], bool] | None = None,
+    pause_reason: Callable[[], str | None] | None = None,
+    takeover_yield: Callable[[str | None], bool] | None = None,
     **run_kwargs,
 ) -> list[ReplayCaptureOutcome]:
     """Drive ``queue`` (mutable, drained in place -- mirrors the CLI's
@@ -613,10 +684,19 @@ def process_replay_queue(
     track up to ``requeue_limit`` times (AC3; ``error`` spends a requeue,
     Пётр 16.11). A ``play_failed`` track is requeued the same way only when
     ``retryable_play_failure`` says its reason is transient (#281: the
-    Spotify driver's stale-device 404 and busy account); without it, never.
-    A ``yielded``
+    Spotify driver's stale-device 404; #325: a repeated takeover); without
+    it, never. A ``yielded``
     track goes to the back of the queue and journals ``requeued`` (reason
     ``yielded``) without spending its requeue (#276); a ``stopped`` one is not requeued.
+
+    Same-account replay (#325): ``pause_reason`` names why run control is
+    paused (the account is busy or unreadable) for its notice and journal;
+    ``confirm_playback`` (passed through ``run_kwargs`` to
+    :func:`run_replay_capture`) checks the replay device still plays the track
+    near the end of the window. ``takeover_yield`` says which yield reasons are
+    takeovers: a track whose previous attempt was taken over, and is taken
+    over again, ends ``play_failed`` with reason :data:`TAKEOVER_REPEATED`
+    instead of yielding forever. Any other outcome resets that count.
 
     Run control (#279): ``control_source`` is wrapped in one
     :class:`~music_intel_mcp.replay_control.RunControl`, polled before each
@@ -650,6 +730,7 @@ def process_replay_queue(
             keep_awake=keep_awake,
             pause_poll_s=pause_poll_s,
             sleep=sleep,
+            pause_reason=pause_reason,
         )
         if control_source is not None
         else None
@@ -660,6 +741,7 @@ def process_replay_queue(
         handled = journal_handled_track_ids(journal_path)
         queue[:] = [t for t in queue if canonical_track_id(t) not in handled]
     requeue_counts: dict[str, int] = {}
+    taken_over: set[str] = set()  # tracks whose last attempt was a takeover
     silent_streak = 0
     failure_streak = 0
     stop_reason: RunStopReason = "queue_empty"
@@ -699,9 +781,20 @@ def process_replay_queue(
                 capture_route=capture_route,
                 control=control,
                 keep_awake=keep_awake,
+                repeated_takeover=(
+                    takeover_yield if canonical_track_id(track) in taken_over else None
+                ),
                 **run_kwargs,
             )
             results.append(outcome)
+            if takeover_yield is not None:
+                if (outcome.outcome == "yielded" and takeover_yield(outcome.reason)) or (
+                    outcome.outcome == "play_failed"
+                    and (outcome.reason or "").startswith(TAKEOVER_REPEATED)
+                ):
+                    taken_over.add(outcome.track_id)
+                else:
+                    taken_over.discard(outcome.track_id)
 
             if outcome.outcome == "stopped":
                 stop_reason = "control_stop"
