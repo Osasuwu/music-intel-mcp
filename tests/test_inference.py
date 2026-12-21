@@ -253,3 +253,38 @@ def test_mel_patches_matches_essentia_tensorflow_input_musicnn() -> None:
     # one zero-padded 128-frame patch; the first 33 frames are the signal's
     assert patches.shape == (1, 128, 96)
     np.testing.assert_allclose(patches[0, :33], reference, rtol=0, atol=1e-3)
+
+
+def test_discogs_embed_patches_returns_one_row_per_patch_in_order_across_batches(tmp_path) -> None:
+    """#312: the section probe keeps patch embeddings unpooled, and a hop-64
+    track runs in batches -- every patch must come back, in order, including
+    the last partial batch."""
+    from music_intel_mcp.inference import DiscogsEffnetOnnxModel
+
+    class _Input:
+        name = "melspectrogram"
+
+    class _Session:
+        def __init__(self) -> None:
+            self.batch_sizes: list[int] = []
+
+        def get_inputs(self):
+            return [_Input()]
+
+        def run(self, outputs, feeds):
+            batch = feeds["melspectrogram"]
+            self.batch_sizes.append(batch.shape[0])
+            return [batch[:, 0, :2]]
+
+    model_path = tmp_path / "model.onnx"
+    model_path.write_bytes(b"")
+    model = DiscogsEffnetOnnxModel(model_path=model_path)
+    session = _Session()
+    model._session = session
+    patches = np.arange(130, dtype=np.float32)[:, None, None] * np.ones((1, 128, 96))
+
+    rows = model.embed_patches(patches)
+
+    assert rows.shape == (130, 2)
+    np.testing.assert_array_equal(rows[:, 0], np.arange(130))
+    assert max(session.batch_sizes) <= 64

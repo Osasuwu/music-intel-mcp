@@ -123,7 +123,7 @@ Run it on the owner's **permanent** root, never on the synthetic type B root tha
 
 ### Section probe: the window decision
 
-The section probe (#312, not built yet) runs in two stages:
+The section probe (#312) runs in two stages. The offline stage and the offline part of the report are built. The live stage, `--controls`, the variant metrics and the decision rule are not built yet.
 
 - **Offline.** It decodes about 2,000 random tracks from the owner's ≥3-play population. The audio is found on YouTube by artist and title and checked against Spotify's duration.
 - **Live.** It captures 100 of those tracks plus about 20 owner-picked controls as **full** tracks on the replay route.
@@ -137,6 +137,16 @@ What the operator does:
    - The probe queues them itself and reports them apart from the random sample.
    - They test the heterogeneity index. If it flags fewer than half of them, the report says "no conclusion" on track heterogeneity rather than "none found".
 2. **Run the offline stage** on the owner's permanent root, about one night of decoding. The report prints the YouTube match rate and every rejected track with its reason.
+
+   ```
+   music-intel section-probe-offline [--data-dir <root>] [--sample-size 2000] [--seed 312]
+   music-intel section-probe-report [--data-dir <root>]
+   ```
+
+   - **What it needs.** `SPOTIFY_CLIENT_ID` and a `spotify-login` on that root, for the track durations. It also needs yt-dlp and ffmpeg, and the Discogs-EffNet model (`DISCOGS_EFFNET_MODEL_PATH`).
+   - **Where it refuses.** It refuses a participant root before it reads a token or sends a search.
+   - **Stopping and resuming.** It can be stopped at any time. Rerun it with the same `--sample-size` and `--seed` to resume: it skips every track already in `section_probe/offline_journal.jsonl`, except the ones whose duration lookup or YouTube search failed (a network drop, a rate limit), which it retries. After an outage, rerun it.
+   - **Disk.** It needs about 6 GB for 2,000 tracks.
 3. **Run the live stage** on the same root, about 7 replay hours over 1–2 nights. Nothing the probe writes goes to the pool.
 4. **Read the report and apply the rule as written.** It gives three results:
    - **The window.** The cheapest variant that passes, or full-track capture when none does.

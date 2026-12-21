@@ -1369,6 +1369,78 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_section_probe_offline(args: argparse.Namespace) -> int:
+    """#312 offline stage: sample the root's ≥3-play tracks, find each on
+    YouTube by artist and title within 2 s of Spotify's duration, decode it in
+    memory and store hop-64 patch embeddings in the four gain modes under
+    ``section_probe/``. Owner's root only: a participant root is refused
+    before any token is read or any search is sent."""
+    from .store import is_participant_root, resolve_data_root
+
+    if is_participant_root(resolve_data_root(args.data_dir)):
+        print(
+            "section-probe-offline: refused -- this is a participant root; the probe "
+            "searches only the owner's own history"
+        )
+        return 2
+    store = _open_store(args)
+
+    app_id = os.environ.get(_SPOTIFY_CLIENT_ID_ENV) or ""
+    if not app_id:
+        print(f"error: {_SPOTIFY_CLIENT_ID_ENV} not set")
+        return 2
+
+    from .spotify_user_auth import SpotifyUserAuth
+
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    if not auth.is_authorized():
+        print("not authorized -- run `music-intel spotify-login` first")
+        return 2
+
+    from .automated_playback import SpotifyPlaybackClient
+    from .inference import DiscogsEffnetOnnxModel
+    from .section_probe_offline import YtDlpYouTubeSearch, run_offline_probe
+    from .stream_decode import YtDlpStreamDecodeSource
+
+    client = SpotifyPlaybackClient(access_token=lambda: auth.access_token())
+
+    def report_progress(entry) -> None:
+        detail = f" -- {entry.reason}" if entry.reason else ""
+        print(f"  {entry.outcome}: {entry.track_id}{detail}")
+
+    try:
+        summary = run_offline_probe(
+            store,
+            sample_size=args.sample_size,
+            seed=args.seed,
+            search=YtDlpYouTubeSearch(),
+            decoder=YtDlpStreamDecodeSource(),
+            # track_duration_s() strips the id's prefix and sends the remainder
+            spotify_duration_s=lambda spotify_id: client.track_duration_s(f"spotify:{spotify_id}"),
+            embedder=DiscogsEffnetOnnxModel(),
+            on_track=report_progress,
+        )
+    except (PermissionError, ValueError) as exc:
+        print(f"section-probe-offline: {exc}")
+        return 2
+    done = ", ".join(f"{k}={v}" for k, v in sorted(summary.outcomes.items())) or "nothing new"
+    print(
+        f"section-probe-offline: {summary.sampled} sampled, "
+        f"{summary.already_journaled} already journaled; this run: {done}"
+    )
+    return 0
+
+
+def _cmd_section_probe_report(args: argparse.Namespace) -> int:
+    """#312 report, offline part: the valid count and its label, the match
+    rate, every rejected track with its reason."""
+    from .section_probe_offline import format_offline_report, offline_report
+
+    store = _open_store(args)
+    print(format_offline_report(offline_report(store)))
+    return 0
+
+
 def _cmd_window_probe_report(args: argparse.Namespace) -> int:
     from .window_probe import (
         build_window_probe_report,
@@ -2129,6 +2201,43 @@ def build_parser() -> argparse.ArgumentParser:
         "pilot's own timbre setting)",
     )
     p_stream_decode_window_probe_report.set_defaults(func=_cmd_stream_decode_window_probe_report)
+
+    p_section_probe_offline = sub.add_parser(
+        "section-probe-offline",
+        help="#312 offline stage: find sampled >=3-play tracks on YouTube, decode them in "
+        "memory and store hop-64 patch embeddings in four gain modes (owner's root only; "
+        "resumes its sample on a rerun)",
+    )
+    p_section_probe_offline.add_argument(
+        "--data-dir",
+        default=None,
+        help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
+    )
+    p_section_probe_offline.add_argument(
+        "--sample-size",
+        type=int,
+        default=2000,
+        help="tracks to sample from the >=3-play population (default: 2000, the domain doc's)",
+    )
+    p_section_probe_offline.add_argument(
+        "--seed",
+        type=int,
+        default=312,
+        help="sampling seed; a rerun must pass the same one to resume (default: 312)",
+    )
+    p_section_probe_offline.set_defaults(func=_cmd_section_probe_offline)
+
+    p_section_probe_report = sub.add_parser(
+        "section-probe-report",
+        help="#312 report, offline part: valid-track count and its label, YouTube match "
+        "rate, and every rejected track with its reason",
+    )
+    p_section_probe_report.add_argument(
+        "--data-dir",
+        default=None,
+        help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
+    )
+    p_section_probe_report.set_defaults(func=_cmd_section_probe_report)
 
     p_replay_capture_youtube = sub.add_parser(
         "replay-capture-youtube",
