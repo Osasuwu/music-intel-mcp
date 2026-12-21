@@ -93,6 +93,13 @@ TAKEOVER = "takeover"
 """Yield reason prefix: the replay's own device plays something replay did
 not ask for, so someone took it over."""
 
+DEVICE_PAUSED = f"{TAKEOVER}: replay device paused"
+"""End-of-window yield reason: the replay's device is active but paused."""
+
+DEVICE_INACTIVE = f"{TAKEOVER}: replay device not active"
+"""End-of-window yield reason: nothing plays, and the active device (if any)
+is not the replay's."""
+
 
 def is_retryable_play_failure(reason: str | None) -> bool:
     """A refused play worth one more try: a 404 from a stale device (the
@@ -187,6 +194,29 @@ class AccountYield:
             return TAKEOVER
         return None
 
+    def confirm(self, uri: str) -> str | None:
+        """Whether the replay's device is the active one and still playing
+        ``uri`` (the item's uri or its ``linked_from``), read now: None, or
+        the reason the capture under way must be discarded (#325). The answer
+        becomes :attr:`reason`, so a failed check pauses the run at its next
+        poll until the account has read quiet for ``quiet_resume_s``, counted
+        from the first quiet read after it."""
+        state = self.refresh()
+        if state is None:
+            return self.reason
+        if state.device_id != self._device_id():
+            reason = ACCOUNT_BUSY if state.is_playing else DEVICE_INACTIVE
+        elif not state.is_playing:
+            reason = DEVICE_PAUSED
+        elif uri not in state.track_uris:
+            reason = TAKEOVER
+        else:
+            reason = None
+        self.reason = reason
+        if reason is not None:
+            self._quiet_since = None
+        return reason
+
     def __call__(self) -> ControlSignal:
         now = self._clock()
         if self._last_read is None or now - self._last_read >= self._poll_s:
@@ -254,6 +284,11 @@ class SpotifyReplayDriver:
                 except Exception as resolve_exc:  # keep the 404 the run acts on
                     reason += f"; device re-resolve failed: {type(resolve_exc).__name__}"
             raise TrackSkipped(reason) from exc
+
+    def confirm_playback(self, track: TrackRef) -> str | None:
+        """The end-of-window check (#325, :meth:`AccountYield.confirm`) for
+        ``track``, which :meth:`play` has started; None keeps the capture."""
+        return self.account.confirm(spotify_track_uri(f"spotify:{track.spotify_id}"))
 
     def pause(self) -> None:
         """Pause the replay's own device, and only when a fresh state read
@@ -378,6 +413,7 @@ def run_spotify_replay(
         # Read right after the source said pause: the account's reason when
         # it was the account that paused, else None (a guard's organic yield).
         pause_reason=lambda: driver.account.reason,
+        confirm_playback=driver.confirm_playback,
         retryable_play_failure=is_retryable_play_failure,
         **kwargs,
     )

@@ -418,6 +418,99 @@ def test_a_stop_before_a_track_plays_nothing(tmp_path):
     assert _stop_line(store)["reason"] == "control_stop"
 
 
+# --- #325: the playback check near the end of the window ----------------- #
+
+
+class _CountingCapture(_Capture):
+    def __init__(self) -> None:
+        super().__init__()
+        self.reads = 0
+
+    def read(self, duration_s: float) -> AudioFrame:
+        self.reads += 1
+        return super().read(duration_s)
+
+
+def test_a_capture_whose_playback_check_fails_is_discarded_and_yields(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    answers = ["takeover"]
+    checked: list[str] = []
+
+    def confirm(track: TrackRef) -> str | None:
+        checked.append(track.name)
+        return answers.pop(0) if answers else None
+
+    results = _run(store, [_t("loud")], capture=capture, driver=driver, confirm_playback=confirm)
+
+    assert [(r.outcome, r.reason) for r in results] == [("yielded", "takeover"), ("ok", None)]
+    assert checked == ["loud-0", "loud-0"]
+    assert [(e["outcome"], e["reason"]) for e in _journal(store)] == [
+        ("yielded", "takeover"),
+        ("requeued", "yielded"),
+        ("ok", None),
+        ("run_stopped", "queue_empty"),
+    ]
+    assert driver.pauses == 2
+
+
+@pytest.mark.parametrize(
+    ("duration", "max_window_s", "reads_at_check"),
+    [
+        # Whole track (10 s, inside the 120 s window): 5 s before its end,
+        # while it still plays -- at its end the player may already have
+        # stopped or moved on. 0.05 s per read: 5 s in = 100 reads.
+        (10.0, 120.0, 100),
+        # A track that exactly fills the window is still whole.
+        (10.0, 10.0, 100),
+        # Truncated (10 s track, 2 s window): the track plays past the
+        # window, so the check runs at the window's end, 40 reads in.
+        (10.0, 2.0, 40),
+    ],
+)
+def test_the_playback_check_runs_5_s_before_a_whole_track_ends_or_at_a_cut_windows_end(
+    tmp_path, duration, max_window_s, reads_at_check
+):
+    store = UserStore(root=tmp_path)
+    capture = _CountingCapture()
+    reads_at: list[int] = []
+
+    def confirm(track: TrackRef) -> str | None:
+        reads_at.append(capture.reads)
+        return None
+
+    results = _run(
+        store,
+        [_t("loud")],
+        capture=capture,
+        driver=_Driver(capture),
+        confirm_playback=confirm,
+        duration=duration,
+        max_window_s=max_window_s,
+    )
+
+    assert [r.outcome for r in results] == ["ok"]
+    assert reads_at == [reads_at_check]
+
+
+def test_a_playback_check_that_raises_is_the_attempts_error(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+
+    def confirm(track: TrackRef) -> str | None:
+        raise ConnectionError("player endpoint down")
+
+    results = _run(
+        store, [_t("loud")], capture=capture, driver=_Driver(capture), confirm_playback=confirm
+    )
+
+    assert (results[0].outcome, results[0].reason) == (
+        "error",
+        "ConnectionError: player endpoint down",
+    )
+
+
 # --- AC2: five consecutive silent captures stop the run ------------------ #
 
 

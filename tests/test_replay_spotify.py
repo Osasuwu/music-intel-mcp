@@ -317,6 +317,87 @@ def test_driver_pause_sends_nothing_when_the_account_is_unreadable():
     assert [c for c in client.calls if c[0] == "pause"] == []
 
 
+# --- the end-of-window check (#325) -------------------------------------- #
+
+
+def _played(client: _Client, sid: str = "abc", **kw) -> SpotifyReplayDriver:
+    driver = _driver(client, **kw)
+    driver.play(_t(sid))
+    return driver
+
+
+def test_confirm_passes_while_the_replay_device_plays_the_queued_track():
+    client = _Client()
+    assert _played(client).confirm_playback(_t("abc")) is None
+
+
+def test_confirm_passes_a_relinked_copy_of_the_queued_track():
+    # Spotify may play a relinked copy: the item's uri differs, its
+    # linked_from is the uri replay asked for, and the state carries both.
+    client = _Client()
+    driver = _played(client)
+    client.live = replace(
+        client.live, track_uris=frozenset({"spotify:track:relinked", "spotify:track:abc"})
+    )
+    assert driver.confirm_playback(_t("abc")) is None
+
+
+def test_confirm_fails_when_the_replay_device_was_paused():
+    client = _Client()
+    driver = _played(client)
+    client.live = replace(client.live, is_playing=False)
+    assert driver.confirm_playback(_t("abc")) == "takeover: replay device paused"
+
+
+def test_confirm_fails_when_the_replay_device_plays_another_track():
+    client = _Client()
+    driver = _played(client)
+    client.live = replace(client.live, track_uris=frozenset({"spotify:track:owner-song"}))
+    assert driver.confirm_playback(_t("abc")) == "takeover"
+
+
+def test_confirm_fails_when_the_owner_moved_the_account_to_another_device():
+    client = _Client()
+    driver = _played(client)
+    client.other = _phone()
+    assert driver.confirm_playback(_t("abc")) == "account_busy"
+
+
+def test_confirm_fails_when_the_replay_device_is_no_longer_the_active_one():
+    # The owner moved playback to the phone and paused it there, or the web
+    # player went away: nothing plays, and not on the replay's device.
+    client = _Client()
+    driver = _played(client)
+    client.other = replace(_phone(), is_playing=False)
+    assert driver.confirm_playback(_t("abc")) == "takeover: replay device not active"
+
+
+def test_confirm_fails_when_the_account_is_unreadable():
+    client = _Client()
+    driver = _played(client)
+    client.state_error = ConnectionError("player endpoint down")
+    assert driver.confirm_playback(_t("abc")) == "account_state_unreadable"
+
+
+def test_a_failed_confirm_pauses_the_run_for_a_full_quiet_wait():
+    # The owner paused the web player mid-capture. The account reads quiet,
+    # but the next track must not start at once over his pause: the run
+    # waits, like any pause, until the account has read quiet for
+    # QUIET_RESUME_S, counted from the first quiet read after the failure.
+    clock = _Clock()
+    client = _Client()
+    driver = _played(client, clock=clock, account_poll_s=30.0)
+    clock.t = 100.0
+    client.live = replace(client.live, is_playing=False)
+    assert driver.confirm_playback(_t("abc")) == "takeover: replay device paused"
+
+    signals = []
+    for t in (100.0, 130.0, 100.0 + 30.0 + QUIET_RESUME_S):
+        clock.t = t
+        signals.append(driver.account())
+    assert signals == ["pause", "pause", "continue"]
+
+
 # --- the consent gate ---------------------------------------------------- #
 
 
@@ -530,6 +611,48 @@ def test_the_owner_listening_mid_capture_pauses_the_run_until_the_account_is_qui
     assert client.violations == []
     assert owner.cleared_at == 10.0
     assert play_times[1] >= owner.cleared_at + QUIET_RESUME_S
+
+
+def test_a_capture_whose_web_player_was_paused_is_discarded_and_the_run_waits(tmp_path):
+    # #325: the owner pauses the web player mid-capture. Nobody plays, so the
+    # account reads quiet and no poll interrupts the capture, but the buffer
+    # holds a stopped track. The end-of-window check discards it, and the
+    # next track waits for the account to read quiet, as after any yield.
+    store = UserStore(root=tmp_path)
+    clock = _Clock()
+    play_times: list[float] = []
+
+    class _Account(_Client):
+        def play(self, track_id: str) -> None:
+            play_times.append(clock.t)
+            super().play(track_id)
+
+    client = _Account()
+    owner = SimpleNamespace(paused=False)
+
+    class _OwnerPausesTheTab(_Capture):
+        def read(self, duration_s: float) -> AudioFrame:
+            if not owner.paused:
+                owner.paused = True
+                client.live = replace(client.live, is_playing=False)
+            return super().read(duration_s)
+
+    results, _ = _run(
+        store,
+        [_t("abc"), _t("def")],
+        client=client,
+        clock=clock,
+        capture=_OwnerPausesTheTab(),
+        driver=_driver(client, clock, account_poll_s=30.0),
+    )
+
+    assert [(r.track_id, r.outcome, r.reason) for r in results] == [
+        ("spotify:abc", "yielded", "takeover: replay device paused"),
+        ("spotify:def", "ok", None),
+        ("spotify:abc", "ok", None),
+    ]
+    assert play_times[1] >= QUIET_RESUME_S
+    assert client.violations == []
 
 
 def test_a_404_track_is_requeued_as_play_failed_once(tmp_path):

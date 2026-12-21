@@ -115,6 +115,9 @@ RMS_SILENCE_THRESHOLD = 0.01
 DEFAULT_REPLAY_WINDOW_S = 120.0
 SILENCE_POLL_INTERVAL_S = 0.5
 MAX_SILENCE_WAIT_S = 20.0  # #275: 11.3 s start observed live; a cold tab start is slower still
+CONFIRM_LEAD_S = 5.0
+"""How long before the end of a whole-track window the playback check runs
+(#325): at the very end the player may already have stopped or moved on."""
 
 ReplayOutcome = Literal[
     "ok",
@@ -357,6 +360,7 @@ def run_replay_capture(
     raw_fingerprint_fn: RawFingerprintFn = compute_raw_fingerprint,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     capture_route: CaptureRoute,
+    confirm_playback: Callable[[TrackRef], str | None] | None = None,
 ) -> ReplayCaptureOutcome:
     """Run one replay capture attempt for ``track`` (already resolved by the
     caller's queue selection — no identity resolution happens here).
@@ -374,6 +378,12 @@ def run_replay_capture(
     the capture (inference, the analysis write, the window-pair probe line,
     ``on_capture_analyzed``): an ``Exception`` there is that track's ``error``.
     ``KeyboardInterrupt`` propagates after the same cleanup.
+
+    ``confirm_playback`` (#325), when given, is asked once per capture
+    whether ``track`` still plays where it should: :data:`CONFIRM_LEAD_S`
+    before the end of a window that holds the whole track, at the end of one
+    that cuts it. A reason ends the attempt ``yielded`` with that reason and
+    the buffer discarded; an exception from it is the attempt's ``error``.
 
     An accepted capture is fingerprinted with ``raw_fingerprint_fn`` right
     after its analysis is written (#270); the sidecar goes through
@@ -459,7 +469,24 @@ def run_replay_capture(
             return _finish("yielded", reason=control.last_pause_reason or _YIELD_REASON)
         return None
 
+    check_pending = confirm_playback is not None
+
+    def _unconfirmed(captured: int) -> ReplayCaptureOutcome | None:
+        """Once ``captured`` samples reach ``check_samples``, ask
+        ``confirm_playback`` once whether the track still plays where it
+        should (#325): a reason discards the buffer and ends the attempt
+        ``yielded``; the ``finally`` pauses the replay device."""
+        nonlocal check_pending
+        if not check_pending or captured < check_samples:
+            return None
+        check_pending = False
+        reason = confirm_playback(track)
+        if reason is None:
+            return None
+        return _finish("yielded", reason=reason)
+
     sink: RingBufferSink | None = None
+    check_samples = 0
     try:
         capture.start()
         keep_awake.acquire()
@@ -488,6 +515,11 @@ def run_replay_capture(
                 )
             if _rms(frame.samples) >= rms_threshold:
                 window_samples = _window_samples(window_len, frame.sample_rate)
+                # A track cut by the window plays on past it: check at the
+                # end. A whole track may have stopped by then: check earlier.
+                check_samples = window_samples
+                if duration_s <= max_window_s:
+                    check_samples -= round(CONFIRM_LEAD_S * frame.sample_rate)
                 # Room for the window plus the read that crosses it: the ring
                 # must not evict here, or its total hovers just under a window
                 # that the read size does not divide and the loop never ends
@@ -509,10 +541,14 @@ def run_replay_capture(
         while sink.total_samples < window_samples:
             if (done := _interrupted()) is not None:
                 return done
+            if (done := _unconfirmed(sink.total_samples)) is not None:
+                return done
             frame = capture.read(poll_interval_s)
             if frame.samples.shape[0] == 0:
                 break
             sink.write(frame)
+        if (done := _unconfirmed(sink.total_samples)) is not None:
+            return done
 
         _pause()
     except Exception as exc:  # #279 AC4: never escapes the run; BaseException does
