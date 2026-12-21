@@ -40,6 +40,7 @@ from music_intel_mcp.replay_spotify import (
     SpotifyReplayDriver,
     consent_gated,
     find_browser_root_pid,
+    is_takeover,
     run_spotify_replay,
 )
 from music_intel_mcp.shared_store import spotify_track_uri
@@ -750,3 +751,47 @@ def test_two_browser_roots_raise_naming_both():
 def test_no_running_browser_raises():
     with pytest.raises(LookupError, match="chrome.exe"):
         find_browser_root_pid("chrome.exe", [], parent_name=lambda pid: None)
+
+
+def test_a_track_the_owner_takes_over_twice_is_a_play_failure_then_retried(tmp_path):
+    # #325: the owner pauses the web player on abc's first two attempts. The
+    # first is a yield; the second in a row is a play failure that spends
+    # abc's one requeue, so abc does not wait its turn forever.
+    store = UserStore(root=tmp_path)
+    clock = _Clock()
+    client = _Client()
+    pauses_left = {"spotify:track:abc": 2}
+
+    class _OwnerPausesAbc(_Capture):
+        def read(self, duration_s: float) -> AudioFrame:
+            (uri,) = client.live.track_uris or {None}
+            if client.live.is_playing and pauses_left.get(uri, 0) > 0:
+                pauses_left[uri] -= 1
+                client.live = replace(client.live, is_playing=False)
+            return super().read(duration_s)
+
+    results, _ = _run(
+        store,
+        [_t("abc"), _t("def")],
+        client=client,
+        clock=clock,
+        capture=_OwnerPausesAbc(),
+        driver=_driver(client, clock, account_poll_s=30.0),
+    )
+
+    assert [(r.track_id, r.outcome, r.reason) for r in results] == [
+        ("spotify:abc", "yielded", "takeover: replay device paused"),
+        ("spotify:def", "ok", None),
+        ("spotify:abc", "play_failed", "takeover_repeated: takeover: replay device paused"),
+        ("spotify:abc", "ok", None),
+    ]
+    assert client.violations == []
+
+
+def test_a_busy_account_is_not_a_takeover():
+    assert is_takeover("takeover")
+    assert is_takeover("takeover: replay device paused")
+    assert not is_takeover("account_busy")
+    assert not is_takeover("account_state_unreadable")
+    assert not is_takeover("takeover_repeated: takeover")
+    assert not is_takeover(None)

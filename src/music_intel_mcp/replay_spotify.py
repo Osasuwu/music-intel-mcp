@@ -42,6 +42,7 @@ from .automated_playback import (
 from .models import TrackRef
 from .replay_capture import (
     DEFAULT_REPLAY_WINDOW_S,
+    TAKEOVER_REPEATED,
     PlayYielded,
     ReplayCaptureOutcome,
     _journal,
@@ -75,7 +76,7 @@ class AccountMismatchError(RuntimeError):
 
 
 MISSING_SPOTIFY_ID = "missing_spotify_id"
-_RETRYABLE_PREFIXES = ("http_404",)
+_RETRYABLE_PREFIXES = ("http_404", TAKEOVER_REPEATED)
 
 ACCOUNT_POLL_S = 30.0
 """How often the run control reads the account's playback state (#325): a
@@ -101,11 +102,20 @@ DEVICE_INACTIVE = f"{TAKEOVER}: replay device not active"
 is not the replay's."""
 
 
+def is_takeover(reason: str | None) -> bool:
+    """A yield because someone took the replay's own device over
+    (:data:`TAKEOVER` and its sub-reasons), not because the account is busy
+    elsewhere or unreadable (#325)."""
+    return reason is not None and (reason == TAKEOVER or reason.startswith(f"{TAKEOVER}:"))
+
+
 def is_retryable_play_failure(reason: str | None) -> bool:
     """A refused play worth one more try: a 404 from a stale device (the
-    driver has re-resolved it). A 403, a missing id or any other refusal will
-    fail the same way again. A busy account is no refusal: the driver yields
-    (:class:`~music_intel_mcp.replay_capture.PlayYielded`)."""
+    driver has re-resolved it), or a track taken over twice in a row
+    (:data:`~music_intel_mcp.replay_capture.TAKEOVER_REPEATED`, #325), which
+    gets its one requeue like any failure. A 403, a missing id or any other
+    refusal will fail the same way again. A busy account is no refusal: the
+    driver yields (:class:`~music_intel_mcp.replay_capture.PlayYielded`)."""
     return reason is not None and reason.startswith(_RETRYABLE_PREFIXES)
 
 
@@ -415,6 +425,7 @@ def run_spotify_replay(
         pause_reason=lambda: driver.account.reason,
         confirm_playback=driver.confirm_playback,
         retryable_play_failure=is_retryable_play_failure,
+        takeover_yield=is_takeover,
         **kwargs,
     )
 

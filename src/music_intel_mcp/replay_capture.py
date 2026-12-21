@@ -312,6 +312,10 @@ def _journal(
 
 _YIELD_REASON = "organic session playing"
 _STOP_REASON = "control stop"
+TAKEOVER_REPEATED = "takeover_repeated"
+"""Reason prefix of the ``play_failed`` a track's second takeover in a row
+ends with (#325): the owner took it back twice, so it spends its one
+requeue and counts toward the failure streak instead of yielding again."""
 RUN_TRACK_ID = "__run__"
 """``track_id`` of the one journal line a run writes when it ends (#279)."""
 
@@ -361,6 +365,7 @@ def run_replay_capture(
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
     capture_route: CaptureRoute,
     confirm_playback: Callable[[TrackRef], str | None] | None = None,
+    repeated_takeover: Callable[[str], bool] | None = None,
 ) -> ReplayCaptureOutcome:
     """Run one replay capture attempt for ``track`` (already resolved by the
     caller's queue selection — no identity resolution happens here).
@@ -384,6 +389,12 @@ def run_replay_capture(
     before the end of a window that holds the whole track, at the end of one
     that cuts it. A reason ends the attempt ``yielded`` with that reason and
     the buffer discarded; an exception from it is the attempt's ``error``.
+
+    ``repeated_takeover`` (#325), when given, turns a yield whose reason it
+    accepts into ``play_failed`` with reason ``takeover_repeated: <reason>``,
+    on every yield path: the play refused, a pause mid-capture, the
+    playback check. The queue passes it only for a track already taken
+    over on its previous attempt.
 
     An accepted capture is fingerprinted with ``raw_fingerprint_fn`` right
     after its analysis is written (#270); the sidecar goes through
@@ -454,6 +465,11 @@ def run_replay_capture(
         except Exception:
             logger.exception("driver.pause() failed on the capture's own path")
 
+    def _yielded(reason: str) -> ReplayCaptureOutcome:
+        if repeated_takeover is not None and repeated_takeover(reason):
+            return _finish("play_failed", reason=f"{TAKEOVER_REPEATED}: {reason}")
+        return _finish("yielded", reason=reason)
+
     def _interrupted() -> ReplayCaptureOutcome | None:
         """Poll ``control`` before a read: the finished ``stopped`` or
         ``yielded`` attempt, or None to go on reading. A yield carries the
@@ -466,7 +482,7 @@ def run_replay_capture(
             return _finish("stopped", reason=_STOP_REASON)
         if control.pause_epoch != epoch0:
             paused = True  # RunControl paused the driver when the pause began
-            return _finish("yielded", reason=control.last_pause_reason or _YIELD_REASON)
+            return _yielded(control.last_pause_reason or _YIELD_REASON)
         return None
 
     check_pending = confirm_playback is not None
@@ -483,7 +499,7 @@ def run_replay_capture(
         reason = confirm_playback(track)
         if reason is None:
             return None
-        return _finish("yielded", reason=reason)
+        return _yielded(reason)
 
     sink: RingBufferSink | None = None
     check_samples = 0
@@ -500,7 +516,7 @@ def run_replay_capture(
             # Nothing of ours plays, so nothing is paused: a pause now would
             # land on whoever holds the account (#325).
             playing = False
-            return _finish("yielded", reason=str(exc) or _YIELD_REASON)
+            return _yielded(str(exc) or _YIELD_REASON)
 
         waited = 0.0
         while waited < max_silence_wait_s:
@@ -656,6 +672,7 @@ def process_replay_queue(
     notifier: Notifier | None = None,
     retryable_play_failure: Callable[[str | None], bool] | None = None,
     pause_reason: Callable[[], str | None] | None = None,
+    takeover_yield: Callable[[str | None], bool] | None = None,
     **run_kwargs,
 ) -> list[ReplayCaptureOutcome]:
     """Drive ``queue`` (mutable, drained in place -- mirrors the CLI's
@@ -712,6 +729,7 @@ def process_replay_queue(
         handled = journal_handled_track_ids(journal_path)
         queue[:] = [t for t in queue if canonical_track_id(t) not in handled]
     requeue_counts: dict[str, int] = {}
+    taken_over: set[str] = set()  # tracks whose last attempt was a takeover
     silent_streak = 0
     failure_streak = 0
     stop_reason: RunStopReason = "queue_empty"
@@ -751,9 +769,20 @@ def process_replay_queue(
                 capture_route=capture_route,
                 control=control,
                 keep_awake=keep_awake,
+                repeated_takeover=(
+                    takeover_yield if canonical_track_id(track) in taken_over else None
+                ),
                 **run_kwargs,
             )
             results.append(outcome)
+            if takeover_yield is not None:
+                if (outcome.outcome == "yielded" and takeover_yield(outcome.reason)) or (
+                    outcome.outcome == "play_failed"
+                    and (outcome.reason or "").startswith(TAKEOVER_REPEATED)
+                ):
+                    taken_over.add(outcome.track_id)
+                else:
+                    taken_over.discard(outcome.track_id)
 
             if outcome.outcome == "stopped":
                 stop_reason = "control_stop"

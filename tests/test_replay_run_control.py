@@ -855,3 +855,137 @@ def test_a_failed_audibility_check_mid_capture_yields_and_requeues(tmp_path):
     outcomes = _run(store, [_t("loud")], capture=c, driver=driver, source=guards)
     assert [o.outcome for o in outcomes] == ["yielded", "ok"]
     assert driver.pauses >= 1
+
+
+# --- #325: a repeated takeover is a play failure -------------------------- #
+
+
+def _is_takeover(reason: str | None) -> bool:
+    return reason is not None and reason.startswith("takeover")
+
+
+def _is_repeated_takeover(reason: str | None) -> bool:
+    return reason is not None and reason.startswith("takeover_repeated")
+
+
+class _YieldingDriver(_Driver):
+    """``play`` raises ``PlayYielded`` with the next scripted reason for the
+    track's name (None: it plays loud). A script that runs out plays loud."""
+
+    def __init__(self, capture: _Capture, scripts: dict[str, list[str | None]]) -> None:
+        super().__init__(capture)
+        self.scripts = {name: list(reasons) for name, reasons in scripts.items()}
+
+    def play(self, track: TrackRef) -> None:
+        self.played.append(track.name)
+        script = self.scripts.get(track.name, [])
+        reason = script.pop(0) if script else None
+        if reason is not None:
+            raise PlayYielded(reason)
+        self.capture.mode = "loud"
+
+
+def _takeover_run(store, queue, driver, **kw):
+    return _run(
+        store,
+        queue,
+        capture=driver.capture,
+        driver=driver,
+        takeover_yield=_is_takeover,
+        retryable_play_failure=_is_repeated_takeover,
+        **kw,
+    )
+
+
+def test_a_second_takeover_of_the_same_track_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"loud-0": ["takeover"] * 10})
+
+    results = _takeover_run(store, [_t("loud")], driver)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+    ]
+    requeued = [e["reason"] for e in _journal(store) if e["outcome"] == "requeued"]
+    assert requeued == ["yielded", "play_failed"]
+
+
+def test_a_takeover_counts_per_track_and_other_tracks_play_between(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "takeover"]})
+
+    results = _takeover_run(store, [_t("abc"), _t("def")], driver)
+
+    assert [(r.track_id, r.outcome) for r in results] == [
+        ("mbid:M-abc-0", "yielded"),
+        ("mbid:M-def-0", "ok"),
+        ("mbid:M-abc-0", "play_failed"),
+        ("mbid:M-abc-0", "ok"),
+    ]
+
+
+def test_a_busy_yield_between_two_takeovers_resets_the_count(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "account_busy", "takeover"]})
+
+    results = _takeover_run(store, [_t("abc")], driver)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("yielded", "account_busy"),
+        ("yielded", "takeover"),
+        ("ok", None),
+    ]
+
+
+def test_without_a_takeover_predicate_every_takeover_stays_a_yield(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["takeover", "takeover"]})
+
+    results = _run(store, [_t("abc")], capture=driver.capture, driver=driver)
+
+    assert [r.outcome for r in results] == ["yielded", "yielded", "ok"]
+
+
+def test_a_second_takeover_mid_capture_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    source = _Source(["continue", "continue", "pause", "continue"] * 2)
+
+    results = _takeover_run(
+        store,
+        [_t("loud")],
+        driver,
+        source=source,
+        duration=0.1,
+        max_window_s=0.1,
+        pause_reason=lambda: "takeover",
+    )
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("ok", None),
+    ]
+
+
+def test_a_second_failed_playback_check_is_a_play_failure(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    driver = _Driver(capture)
+    answers = ["takeover: replay device paused", "takeover"]
+
+    def confirm(track: TrackRef) -> str | None:
+        return answers.pop(0) if answers else None
+
+    results = _takeover_run(store, [_t("loud")], driver, confirm_playback=confirm)
+
+    assert [(r.outcome, r.reason) for r in results] == [
+        ("yielded", "takeover: replay device paused"),
+        ("play_failed", "takeover_repeated: takeover"),
+        ("ok", None),
+    ]
+    assert driver.pauses == 3
