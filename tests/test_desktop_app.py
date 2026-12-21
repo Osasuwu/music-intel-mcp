@@ -174,6 +174,26 @@ def test_main_loads_dotenv_before_opening_the_store(tmp_path, monkeypatch, fake_
     assert captured["store"].root == root
 
 
+def test_main_dotenv_never_overrides_the_host_environment(tmp_path, monkeypatch, fake_tray):
+    """Host env wins over the dotenv file, as in ``cli.main``."""
+    from dotenv import load_dotenv as real_load_dotenv
+
+    monkeypatch.setattr(desktop_app, "load_dotenv", real_load_dotenv)
+    monkeypatch.chdir(tmp_path)
+    host_root = tmp_path / "from-host"
+    monkeypatch.setenv("MUSIC_INTEL_DATA_DIR", str(host_root))
+    (tmp_path / ".env").write_text(
+        f"MUSIC_INTEL_DATA_DIR={(tmp_path / 'from-dotenv').as_posix()}\n", encoding="utf-8"
+    )
+    captured: dict[str, UserStore] = {}
+    monkeypatch.setattr(
+        desktop_app, "_run_loop", lambda stop, status, store: captured.update(store=store)
+    )
+
+    assert desktop_app.main([]) == 0
+    assert captured["store"].root == host_root
+
+
 def test_build_live_resolver_wires_the_own_history_rung(tmp_path, monkeypatch):
     for name in ("ACOUSTID_API_KEY", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
         monkeypatch.delenv(name, raising=False)

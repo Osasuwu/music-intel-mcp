@@ -471,6 +471,25 @@ def test_history_index_track_key_is_the_history_canonical_key():
     assert index.lookup(title="Song", artist="Artist").track_key == "isrc:ISRC-1"
 
 
+def test_history_index_counts_plays_per_history_track_not_per_spotify_id():
+    """Two Spotify ids carrying one ISRC are one history track (the canonical
+    key timbre selection uses): their plays add up and they are one candidate,
+    so 2+2 plays outvote another track's 3."""
+    events = [
+        _sp_event("S-a", isrc="ISRC-1"),
+        _sp_event("S-a", isrc="ISRC-1"),
+        _sp_event("S-b", isrc="ISRC-1"),
+        _sp_event("S-b", isrc="ISRC-1"),
+        _sp_event("S-c"),
+        _sp_event("S-c"),
+        _sp_event("S-c"),
+    ]
+
+    match = SpotifyHistoryIndex.from_events(events).lookup(title="Song", artist="Artist")
+
+    assert (match.track_key, match.spotify_id, match.candidates) == ("isrc:ISRC-1", "S-a", 2)
+
+
 class _RaisingSpotifySearch:
     def search(self, *, title: str, artist: str) -> str | None:
         raise RuntimeError("https://api.example/?client=SECRET-KEY failed")

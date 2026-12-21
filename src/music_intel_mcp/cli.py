@@ -561,6 +561,7 @@ def _link_collector_records(args, user_store, events, records) -> None:
     aliases, which ``resolve_track_key`` reads on every call."""
     from .collector_link import link_collector_records
     from .metadata_crosswalk import run_metadata_crosswalk
+    from .store import load_aliases
 
     report = link_collector_records(user_store, events, [r.track_id for r in records])
     print(
@@ -576,6 +577,9 @@ def _link_collector_records(args, user_store, events, records) -> None:
         user_store.root,
         isrc_index=index,
         spotify_isrc_lookup=SpotifyApiIsrcSource(data_root=user_store.root).lookup_cached,
+        frozen_losers=load_aliases(user_store.pool_aliases_path)
+        if user_store.pool_aliases_path is not None
+        else {},
     )
     print(
         f"  crosswalk: wrote {len(result.aliases_written)} alias(es), "

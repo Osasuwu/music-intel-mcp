@@ -91,6 +91,29 @@ def test_analyze_with_an_mb_index_runs_the_crosswalk(tmp_path, capsys):
     assert "timbre=1.00" in out
 
 
+def test_analyze_crosswalk_never_overrides_a_pool_capture_alias(tmp_path, capsys):
+    """The tray already joined spotify:t2 to the key its capture was stored
+    under (a frozen pool alias). A root crosswalk alias for the same loser
+    would win in resolve_track_key and silently re-route it."""
+    root, pool = _collector_participant(tmp_path)
+    store = UserStore(root=root, pool_root=pool)
+    store.append_analysis_alias("spotify:t2", "isrc:ISRC2", tier="collector_spotify_search")
+    index = tmp_path / "isrc_to_mbid.tsv"
+    index.write_text("ISRC2\tmbid-2\n", encoding="utf-8")
+    (root / "spotify_isrc_cache.jsonl").write_text(
+        '{"spotify_id": "t2", "isrc": "ISRC2"}\n', encoding="utf-8"
+    )
+
+    rc = main(
+        ["analyze", "--data-dir", str(root), "--pool-dir", str(pool), "--mb-index", str(index)]
+    )
+
+    assert rc == 0
+    assert "crosswalk: wrote 0 alias(es)" in capsys.readouterr().out
+    assert load_aliases(root / "aliases.jsonl") == {}
+    assert store.resolve_track_key("spotify:t2") == "isrc:ISRC2"
+
+
 def test_cli_live_resolver_wires_the_own_history_rung(tmp_path, monkeypatch):
     for name in ("ACOUSTID_API_KEY", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
         monkeypatch.delenv(name, raising=False)

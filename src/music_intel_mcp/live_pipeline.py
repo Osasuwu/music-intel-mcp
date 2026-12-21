@@ -70,7 +70,7 @@ _NEAR_MISS_LEVELS = {"spotify_search", "mb_name"}
 # found to the deeper isrc/mbid key the capture was stored under.
 COLLECTOR_HISTORY_TIER = "collector_history"
 COLLECTOR_SPOTIFY_SEARCH_TIER = "collector_spotify_search"
-_DEEPER_THAN_SPOTIFY_LEVELS = {"isrc", "mbid"}
+_DEEPER_THAN_SPOTIFY_LEVELS = {"isrc", "mbid", "mb_name"}
 
 
 def live_capture_journal_path(store: UserStore) -> Path:

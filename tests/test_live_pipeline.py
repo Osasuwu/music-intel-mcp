@@ -809,6 +809,24 @@ def test_spotify_search_hit_resolved_deeper_aliases_spotify_key_to_record_key(tm
     assert load_aliases(store.pool_aliases_path) == {"spotify:SP-1": "mbid:M-1"}
 
 
+def test_spotify_search_hit_resolved_by_mb_name_aliases_spotify_key_to_record_key(
+    tmp_path,
+) -> None:
+    """The Spotify hit has no ISRC, MB name search finds the mbid: the record is
+    keyed mbid: and history's spotify: key must still be linked to it."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"}),
+        mb_name_search=InMemoryMusicBrainzNameSearchSource({("Song", "Artist"): "M-2"}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None
+    assert (result.identity.level, result.identity.spotify_id) == ("mb_name", "SP-1")
+    assert load_aliases(store.pool_aliases_path) == {"spotify:SP-1": "mbid:M-2"}
+
+
 def test_spotify_search_hit_keyed_spotify_writes_no_alias(tmp_path) -> None:
     store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
     resolver = LiveIdentityResolver(

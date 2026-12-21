@@ -202,8 +202,10 @@ def _is_resolvable(
     browser — so browser candidates are only admitted if their track actually
     resolves through the identity waterfall to something more specific than a
     bare name match. This gate runs pre-capture (no PCM yet), so it only ever
-    reaches the waterfall's text rungs (spotify_search, mb_name) — the
-    ``fingerprint=None`` AcoustID rung is a no-op here (#145). See
+    reaches the waterfall's text rungs (own history since #326, spotify_search,
+    mb_name) — the ``fingerprint=None`` AcoustID rung is a no-op here (#145).
+    A title/artist the participant has played before admits the tab: their
+    own history is evidence it is music. See
     docs/domain/live-capture-pipeline.md for why an allowlist alone can't do
     this.
 

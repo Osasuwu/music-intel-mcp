@@ -250,7 +250,10 @@ class SpotifyHistoryIndex:
 
     When several history tracks share a name key (the same song on different
     releases), the one with the most valid plays (``temporal._is_valid``)
-    wins; a tie goes to the lexicographically smaller key. Unlike
+    wins; a tie goes to the lexicographically smaller key. A track is its
+    ``canonical_track_id`` -- the key timbre selection counts plays under -- so
+    two Spotify ids carrying one ISRC are one track and their plays add up;
+    its ``spotify_id`` is the one with the most plays within it. Unlike
     :class:`TitleArtistYoutubeIndex` an ambiguous key is not dropped: every
     candidate is this participant's own play of the same title/artist, so any
     of them is a correct join, and the most-played is the one analysis
@@ -263,20 +266,20 @@ class SpotifyHistoryIndex:
     def from_events(cls, events: Iterable[ListenEvent]) -> SpotifyHistoryIndex:
         from .temporal import _is_valid
 
-        plays: dict[str, dict[tuple[str, str], int]] = {}
+        # name key -> history track (canonical key) -> spotify id -> valid plays
+        plays: dict[str, dict[str, dict[str, int]]] = {}
         for event in events:
             spotify_id = event.track.spotify_id
             if not spotify_id:
                 continue
             key = normalize_track_name(event.track.name, event.track.artist)
-            candidate = (canonical_track_id(event.track), spotify_id)
-            counts = plays.setdefault(key, {})
-            counts[candidate] = counts.get(candidate, 0) + (1 if _is_valid(event.context) else 0)
+            ids = plays.setdefault(key, {}).setdefault(canonical_track_id(event.track), {})
+            ids[spotify_id] = ids.get(spotify_id, 0) + (1 if _is_valid(event.context) else 0)
         mapping: dict[str, HistoryMatch] = {}
-        for key, counts in plays.items():
-            (track_key, spotify_id), _ = min(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            distinct = len({track for track, _sid in counts})
-            mapping[key] = HistoryMatch(spotify_id, track_key, distinct)
+        for key, tracks in plays.items():
+            track_key, ids = min(tracks.items(), key=lambda kv: (-sum(kv[1].values()), kv[0]))
+            spotify_id = min(ids.items(), key=lambda kv: (-kv[1], kv[0]))[0]
+            mapping[key] = HistoryMatch(spotify_id, track_key, len(tracks))
         return cls(mapping)
 
     def lookup_key(self, name_key: str) -> HistoryMatch | None:
@@ -412,8 +415,9 @@ class ProvenanceSidecar(BaseModel):
 
 class LiveResolvedIdentity(BaseModel):
     """Outcome of one live-waterfall resolution. ``level`` is the rung reached
-    (AC2). ``name_key`` is populated only when the waterfall bottoms out at the
-    normalized-name rung."""
+    (AC2). ``name_key`` is populated when the waterfall bottoms out at the
+    normalized-name rung, and on an own-history hit (#326), whose capture keeps
+    the ``name:`` key and is aliased to ``history_key``."""
 
     model_config = ConfigDict(extra="forbid")
 

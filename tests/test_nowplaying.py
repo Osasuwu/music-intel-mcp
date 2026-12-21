@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import pytest
 
@@ -15,7 +16,9 @@ from music_intel_mcp.identity import (
 from music_intel_mcp.live_identity import (
     InMemoryMusicBrainzNameSearchSource,
     LiveIdentityResolver,
+    SpotifyHistoryIndex,
 )
+from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.nowplaying import (
     InMemoryNowPlayingSource,
     NowPlayingInfo,
@@ -123,6 +126,29 @@ def test_select_now_playing_admits_resolvable_browser_session() -> None:
 
     assert result is not None
     assert result.title == "Around the World"
+
+
+def test_select_now_playing_admits_browser_session_matching_own_history() -> None:
+    # #326: the own-history rung is a text rung too; a browser tab playing a
+    # title/artist the participant has played is admitted with no network rung.
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    history = SpotifyHistoryIndex.from_events(
+        [
+            ListenEvent(
+                track=TrackRef(name="Song", artist="Artist", spotify_id="S1"),
+                played_at=datetime(2026, 1, 1, tzinfo=UTC),
+                source="spotify_extended",
+            )
+        ]
+    )
+    resolver = LiveIdentityResolver(history_index=history)
+
+    result = _select_now_playing(candidates, resolver=resolver)
+
+    assert result is not None
+    assert result.title == "Song"
 
 
 # #145 AC2: the gate runs on every 5s poll, so a session-lifetime admission
