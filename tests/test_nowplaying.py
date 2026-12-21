@@ -433,21 +433,31 @@ class _FlakySpotifySearch:
 def test_select_now_playing_retries_a_rejection_caused_by_a_rung_error() -> None:
     """#326 review: a rung error falls through to level name, a rejection. It
     says nothing about the tab, so it must not be memoized for the session --
-    the next poll resolves again and admits the tab -- while the drop
-    breadcrumb still fires once, not on every poll of the outage."""
+    a poll after the cooldown resolves again and admits the tab -- while the
+    drop breadcrumb still fires once, not on every poll of the outage."""
     candidates = [
         _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
     ]
     search = _FlakySpotifySearch()
     resolver = LiveIdentityResolver(spotify_search=search)
-    memo: dict[tuple[str, str, str], bool | None] = {}
+    memo: dict[tuple[str, str, str], bool | float] = {}
     drops: list[NowPlayingInfo] = []
+    now = [1000.0]
 
     first = _select_now_playing(
-        candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+        candidates,
+        resolver=resolver,
+        admission_memo=memo,
+        on_drop=drops.append,
+        clock=lambda: now[0],
     )
+    now[0] += np_module.RUNG_ERROR_RETRY_S
     second = _select_now_playing(
-        candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+        candidates,
+        resolver=resolver,
+        admission_memo=memo,
+        on_drop=drops.append,
+        clock=lambda: now[0],
     )
 
     assert first is None
@@ -465,17 +475,25 @@ class _DownSpotifySearch:
 
 
 def test_select_now_playing_reports_an_outage_rejection_once_but_keeps_retrying() -> None:
+    """#326 round 2: during an outage the tab is re-resolved once per
+    cooldown, not on every 5 s poll -- each retry may spend Spotify's whole
+    backoff and stall the poll thread."""
     candidates = [
         _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
     ]
     search = _DownSpotifySearch()
     resolver = LiveIdentityResolver(spotify_search=search)
-    memo: dict[tuple[str, str, str], bool | None] = {}
+    memo: dict[tuple[str, str, str], bool | float] = {}
     drops: list[NowPlayingInfo] = []
+    retry = np_module.RUNG_ERROR_RETRY_S
 
-    for _ in range(3):
+    for t in (0.0, 5.0, retry - 1.0, retry, retry + 5.0, 2 * retry):
         _select_now_playing(
-            candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+            candidates,
+            resolver=resolver,
+            admission_memo=memo,
+            on_drop=drops.append,
+            clock=lambda t=t: t,
         )
 
     assert search.calls == 3

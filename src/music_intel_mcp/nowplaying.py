@@ -22,6 +22,7 @@ relationship.
 from __future__ import annotations
 
 import json
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,7 +96,7 @@ class SmtcNowPlayingSource:
         drop_log_path: str | Path | None = None,
     ) -> None:
         self._identity_resolver = identity_resolver
-        self._admission_memo: dict[tuple[str, str, str], bool | None] = {}
+        self._admission_memo: dict[tuple[str, str, str], bool | float] = {}
         self._drop_log_path = (
             Path(drop_log_path)
             if drop_log_path is not None
@@ -187,6 +188,12 @@ def _classify_app(
     return "other"
 
 
+RUNG_ERROR_RETRY_S = 300.0
+"""Cooldown before a browser tab rejected by a rung error is re-resolved
+(#326 round 2): retrying on every 5 s poll would re-run Spotify's backoff
+each time against a throttled or failing API."""
+
+
 def _admission_memo_key(candidate: _SmtcCandidate) -> tuple[str, str, str]:
     """Mirrors ``continuous_capture.py``'s ``_track_key`` shape."""
     return (candidate.info.title, candidate.info.artist, candidate.info.app_id)
@@ -195,7 +202,8 @@ def _admission_memo_key(candidate: _SmtcCandidate) -> tuple[str, str, str]:
 def _is_resolvable(
     candidate: _SmtcCandidate,
     resolver: LiveIdentityResolver,
-    admission_memo: dict[tuple[str, str, str], bool | None],
+    admission_memo: dict[tuple[str, str, str], bool | float],
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     """A browser SMTC session's ``app_id`` can't distinguish a music tab from
     any other tab (e.g. a podcast, a video call) playing audio in the same
@@ -215,20 +223,27 @@ def _is_resolvable(
     the waterfall repeatedly.
 
     A rejection caused by a rung error (#326: the waterfall falls through to
-    the name level) says nothing about the tab, so it is not memoized: the
-    key is kept with ``None``, which makes the next poll resolve again while
-    the caller still reports the drop only once."""
+    the name level) says nothing about the tab, so it is not memoized as a
+    verdict: the key holds the ``clock()`` time after which it is resolved
+    again (:data:`RUNG_ERROR_RETRY_S` from now). Until then the tab stays
+    rejected without a resolver call, and the caller, seeing the key,
+    reports the drop only once."""
     key = _admission_memo_key(candidate)
     cached = admission_memo.get(key)
-    if cached is not None:
+    if isinstance(cached, bool):
         return cached
+    if cached is not None and clock() < cached:
+        return False
     identity = resolver.resolve(
         title=candidate.info.title,
         artist=candidate.info.artist,
         fingerprint=None,
     )
     verdict = identity.level != "name"
-    admission_memo[key] = None if (identity.rung_errors and not verdict) else verdict
+    if identity.rung_errors and not verdict:
+        admission_memo[key] = clock() + RUNG_ERROR_RETRY_S
+    else:
+        admission_memo[key] = verdict
     return verdict
 
 
@@ -236,8 +251,9 @@ def _select_now_playing(
     candidates: list[_SmtcCandidate],
     *,
     resolver: LiveIdentityResolver,
-    admission_memo: dict[tuple[str, str, str], bool | None] | None = None,
+    admission_memo: dict[tuple[str, str, str], bool | float] | None = None,
     on_drop: Callable[[NowPlayingInfo], None] | None = None,
+    clock: Callable[[], float] = time.monotonic,
     spotify_stem: str = DEFAULT_SPOTIFY_APP_STEM,
     browser_stems: frozenset[str] = DEFAULT_BROWSER_APP_STEMS,
 ) -> NowPlayingInfo | None:
@@ -274,7 +290,7 @@ def _select_now_playing(
             continue
         if app_class == "browser":
             was_cached = _admission_memo_key(candidate) in admission_memo
-            if not _is_resolvable(candidate, resolver, admission_memo):
+            if not _is_resolvable(candidate, resolver, admission_memo, clock):
                 if on_drop is not None and not was_cached:
                     on_drop(candidate.info)
                 continue
