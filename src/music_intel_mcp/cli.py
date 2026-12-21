@@ -1407,11 +1407,17 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         account=args.account,
         fetch_account_id=fetch_account_id,
         has_consent=has_consent,
-        driver=SpotifyReplayDriver(client, device_name=device_name),
+        driver=SpotifyReplayDriver(
+            client, device_name=device_name, quiet_resume_s=args.quiet_resume
+        ),
         own_tracks=own_tracks,
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
         guards=build_replay_guards(
-            store, browser_app_id=args.browser_app_id, notifier=notifier, own_tracks=own_tracks
+            store,
+            browser_app_id=args.browser_app_id,
+            notifier=notifier,
+            own_tracks=own_tracks,
+            quiet_resume_s=args.quiet_resume,
         ),
         capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
         store=store,
@@ -2416,6 +2422,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--resume",
         action="store_true",
         help="skip tracks the replay journal already settles (#277)",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--quiet-resume",
+        dest="quiet_resume",
+        type=float,
+        default=30.0,
+        help="#325: seconds the account and the other players must stay quiet "
+        "after a yield before the replay takes the account back (default: 30)",
     )
     p_replay_capture_spotify.set_defaults(func=_cmd_replay_capture_spotify)
 

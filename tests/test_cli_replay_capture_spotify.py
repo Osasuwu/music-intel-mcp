@@ -161,3 +161,66 @@ def test_a_browser_without_a_known_device_name_needs_one(tmp_path, monkeypatch, 
     assert rc == 2
     assert "pass --device-name" in capsys.readouterr().out
     assert not devices.called
+
+
+def _run_to_the_replay(tmp_path, monkeypatch, extra: list[str]) -> dict:
+    """Run the command up to the replay loop with every Windows and model
+    piece faked; return the keyword arguments the driver and the guards got."""
+    import music_intel_mcp.capture as capture_mod
+    import music_intel_mcp.inference as inference_mod
+    import music_intel_mcp.replay_control as control_mod
+    import music_intel_mcp.replay_guards as guards_mod
+    import music_intel_mcp.replay_spotify as spotify_mod
+
+    seen: dict = {}
+
+    def driver(client, **kw):
+        seen["driver"] = kw
+        return object()
+
+    def guards(store, **kw):
+        seen["guards"] = kw
+        return object()
+
+    monkeypatch.setattr(spotify_mod, "SpotifyReplayDriver", driver)
+    monkeypatch.setattr(spotify_mod, "run_spotify_replay", lambda **kw: [])
+    monkeypatch.setattr(guards_mod, "build_replay_guards", guards)
+    monkeypatch.setattr(guards_mod, "WindowsToastNotifier", lambda: None)
+    monkeypatch.setattr(capture_mod, "WasapiProcessLoopbackCapture", lambda **kw: None)
+    monkeypatch.setattr(inference_mod, "DiscogsEffnetOnnxModel", lambda: None)
+    monkeypatch.setattr(inference_mod, "MtgJamendoClassifier", lambda: None)
+    monkeypatch.setattr(control_mod, "WindowsKeepAwake", lambda: None)
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(
+                200, json={"devices": [{"id": "d1", "name": "Web Player (Chrome)"}]}
+            )
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main([*_argv(tmp_path), "--browser-pid", "4242", *extra])
+
+    assert rc == 0
+    assert not play.called
+    return seen
+
+
+def test_the_quiet_resume_flag_reaches_the_account_and_the_guards(tmp_path, monkeypatch):
+    # #325: how long the account must read quiet before the replay takes it
+    # back is the operator's to set, for the account poll and the SMTC yield.
+    seen = _run_to_the_replay(tmp_path, monkeypatch, ["--quiet-resume", "12"])
+
+    assert seen["driver"]["quiet_resume_s"] == 12.0
+    assert seen["guards"]["quiet_resume_s"] == 12.0
+
+
+def test_the_quiet_resume_wait_defaults_to_30_s(tmp_path, monkeypatch):
+    seen = _run_to_the_replay(tmp_path, monkeypatch, [])
+
+    assert seen["driver"]["quiet_resume_s"] == 30.0
+    assert seen["guards"]["quiet_resume_s"] == 30.0
