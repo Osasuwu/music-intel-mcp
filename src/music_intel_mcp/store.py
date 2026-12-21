@@ -488,12 +488,19 @@ class UserStore:
         loser side of an accepted near-dup merge counts as analysed once its
         winner has been. Scope is deliberately narrow to this call site
         (decision ce94e03c-acf1-4533-99cf-2fbbca36b3c4); the replay queue
-        selector and pool-history intersection are not wired here."""
-        track_id = self.resolve_track_key(track_id)
-        pool_path = self.pool_audio_analysis_path(track_id)
-        if pool_path is not None and pool_path.exists():
-            return True
-        return self.audio_analysis_path(track_id).exists()
+        selector and pool-history intersection are not wired here.
+
+        #326 (grill S2): the key's own file counts too, not only its winner's.
+        A live capture keeps its ``name:`` key and gets an alias to a history
+        key that replay may never have analysed; checking only the winner
+        would re-capture and re-infer that track on every play."""
+        for key in dict.fromkeys((track_id, self.resolve_track_key(track_id))):
+            pool_path = self.pool_audio_analysis_path(key)
+            if pool_path is not None and pool_path.exists():
+                return True
+            if self.audio_analysis_path(key).exists():
+                return True
+        return False
 
     def write_audio_analysis(
         self,
@@ -723,6 +730,26 @@ class UserStore:
         pool_aliases = load_aliases(self.pool_aliases_path) if self.pool_aliases_path else {}
         root_aliases = load_aliases(self.aliases_path)
         return resolve_key(track_id, pool_aliases=pool_aliases, root_aliases=root_aliases)
+
+    def append_analysis_alias(self, loser: str, winner: str, *, tier: str) -> bool:
+        """#326: record ``loser -> winner`` beside the analyses -- the pool's
+        ``aliases.jsonl`` when a pool is configured (pool records carry no
+        provenance, so their aliases live with them), else the root's.
+
+        Frozen: a ``loser`` already aliased in either map is never re-aliased,
+        so a later, different answer cannot silently move a record between
+        tracks. Returns whether a line was written."""
+        pool_path = self.pool_aliases_path
+        existing = load_aliases(self.aliases_path)
+        if pool_path is not None:
+            existing = {**load_aliases(pool_path), **existing}
+        if loser in existing or loser == winner:
+            return False
+        path = pool_path if pool_path is not None else self.aliases_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"loser": loser, "winner": winner, "tier": tier}) + "\n")
+        return True
 
     def read_fingerprint(self, track_id: str) -> list[int] | None:
         """Pool-first-then-root read, mirroring ``has_audio_analysis``.

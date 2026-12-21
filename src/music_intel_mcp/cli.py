@@ -90,6 +90,7 @@ from .live_identity import (
     AcoustIdApiSource,
     LiveIdentityResolver,
     LiveNegativeCache,
+    SpotifyHistoryIndex,
     TitleArtistYoutubeIndex,
 )
 from .live_pipeline import run_live_capture_spike
@@ -531,7 +532,7 @@ def _build_live_resolver(args: argparse.Namespace) -> LiveIdentityResolver:
         spotify_isrc = isrc_source
 
     store = _open_store(args)
-    youtube_history_index = TitleArtistYoutubeIndex.from_events(store.load_history())
+    events = store.load_history()
 
     return LiveIdentityResolver(
         acoustid_source=acoustid_source,
@@ -539,7 +540,8 @@ def _build_live_resolver(args: argparse.Namespace) -> LiveIdentityResolver:
         spotify_isrc=spotify_isrc,
         isrc_index=MusicBrainzIsrcIndex(path=getattr(args, "mb_index", None)),
         negative_cache=LiveNegativeCache(root=args.data_dir),
-        youtube_history_index=youtube_history_index,
+        history_index=SpotifyHistoryIndex.from_events(events),
+        youtube_history_index=TitleArtistYoutubeIndex.from_events(events),
     )
 
 
@@ -550,6 +552,39 @@ def _build_artist_resolver(args: argparse.Namespace) -> ArtistIdentityResolver:
     index = MusicBrainzArtistUrlIndex(path=getattr(args, "artist_index", None))
     cache = ArtistIdentityCache(root=args.data_dir)
     return ArtistIdentityResolver(index, cache=cache)
+
+
+def _link_collector_records(args, user_store, events, records) -> None:
+    """#326 decision 7: before timbre selection, bridge passive-collector
+    ``name:`` records to history (pool aliases, frozen), then run the #178
+    crosswalk when the MusicBrainz ISRC index is configured. Both only append
+    aliases, which ``resolve_track_key`` reads on every call."""
+    from .collector_link import link_collector_records
+    from .metadata_crosswalk import run_metadata_crosswalk
+    from .store import load_aliases
+
+    report = link_collector_records(user_store, events, [r.track_id for r in records])
+    print(
+        f"collector link: linked={report.linked} "
+        f"ambiguous_resolved={report.ambiguous_resolved} unmatched={report.unmatched} "
+        f"already_linked={report.already_linked}"
+    )
+    index = MusicBrainzIsrcIndex(path=getattr(args, "mb_index", None))
+    if index.available_path() is None:
+        print("  crosswalk: skipped (no MusicBrainz ISRC index configured)")
+        return
+    result = run_metadata_crosswalk(
+        user_store.root,
+        isrc_index=index,
+        spotify_isrc_lookup=SpotifyApiIsrcSource(data_root=user_store.root).lookup_cached,
+        frozen_losers=load_aliases(user_store.pool_aliases_path)
+        if user_store.pool_aliases_path is not None
+        else {},
+    )
+    print(
+        f"  crosswalk: wrote {len(result.aliases_written)} alias(es), "
+        f"ambiguous={len(result.ambiguous)}"
+    )
 
 
 def _cmd_analyze(args: argparse.Namespace) -> int:
@@ -571,6 +606,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     # #165 AC4: node tier never asks a phone-only participant for a separate
     # identifier -- user_id defaults to the participant root's own name.
     user_id = args.user_id or user_store.root.name
+    records = user_store.list_pool_audio_analyses() + user_store.list_audio_analyses()
+    _link_collector_records(args, user_store, events, records)
     profile = analyze(
         events,
         user_id=user_id,
@@ -583,7 +620,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         # records there). The analyzer intersects them with this history, so
         # other participants' pool tracks never reach the profile.
         timbre_source=TimbreSource(
-            records=user_store.list_pool_audio_analyses() + user_store.list_audio_analyses(),
+            records=records,
             resolve_key=user_store.resolve_track_key,
         ),
     )
@@ -681,14 +718,18 @@ def _cmd_crosswalk(args: argparse.Namespace) -> int:
     Spotify ISRC cache) -- no live API call at run time."""
     from .metadata_crosswalk import run_metadata_crosswalk
     from .spotify_api import SpotifyApiIsrcSource
+    from .store import load_aliases
 
     index = MusicBrainzIsrcIndex(path=args.mb_index)
     spotify_source = SpotifyApiIsrcSource(data_root=args.data_dir)
 
+    # #326: never override a capture alias the tray froze in the pool.
+    pool_aliases_path = _open_store(args).pool_aliases_path
     result = run_metadata_crosswalk(
         args.data_dir,
         isrc_index=index,
         spotify_isrc_lookup=spotify_source.lookup_cached,
+        frozen_losers=load_aliases(pool_aliases_path) if pool_aliases_path else {},
     )
 
     print(f"crosswalk: wrote {len(result.aliases_written)} alias(es)")

@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import threading
 from collections.abc import Sequence
+
+from dotenv import find_dotenv, load_dotenv
 
 from .continuous_capture import run_continuous_capture
 from .identity import MusicBrainzIsrcIndex
@@ -25,6 +28,7 @@ from .live_identity import (
     AcoustIdApiSource,
     LiveIdentityResolver,
     LiveNegativeCache,
+    SpotifyHistoryIndex,
     TitleArtistYoutubeIndex,
 )
 from .store import PoolNotConfiguredError, UserStore, open_user_store
@@ -39,7 +43,8 @@ def _build_live_resolver(store: UserStore) -> LiveIdentityResolver:
     instead of crashing the tray loop. The #170 AC4/AC5 youtube-history rung
     is always local (built from this participant's own imported Takeout
     history), so it wires in unconditionally alongside the other local
-    rungs."""
+    rungs. So does the #326 own-history rung, built from the same history
+    load."""
     from .spotify_api import SpotifyApiIsrcSource, SpotifySearchApiSource
 
     acoustid_source = AcoustIdApiSource() if os.environ.get("ACOUSTID_API_KEY") else None
@@ -50,16 +55,49 @@ def _build_live_resolver(store: UserStore) -> LiveIdentityResolver:
         spotify_search = SpotifySearchApiSource(isrc_source=isrc_source)
         spotify_isrc = isrc_source
 
-    youtube_history_index = TitleArtistYoutubeIndex.from_events(store.load_history())
+    events = store.load_history()
 
     return LiveIdentityResolver(
+        history_index=SpotifyHistoryIndex.from_events(events),
         acoustid_source=acoustid_source,
         spotify_search=spotify_search,
         spotify_isrc=spotify_isrc,
         isrc_index=MusicBrainzIsrcIndex(),
         negative_cache=LiveNegativeCache(root=store.root),
-        youtube_history_index=youtube_history_index,
+        youtube_history_index=TitleArtistYoutubeIndex.from_events(events),
     )
+
+
+def rung_summary(resolver: LiveIdentityResolver, *, fpcalc_on_path: bool) -> str:
+    """One line naming the waterfall rungs that can fire and, for each one
+    that cannot, why (#326): a tray missing every credential and ``fpcalc``
+    ran only the name rung for months with nothing on screen to say so."""
+    isrc_index = resolver.isrc_index
+    if isrc_index is None:
+        isrc_on = False
+    elif isinstance(isrc_index, MusicBrainzIsrcIndex):
+        isrc_on = isrc_index.available_path() is not None
+    else:
+        isrc_on = True
+    if resolver.acoustid_source is None:
+        acoustid_off: str | None = "no ACOUSTID_API_KEY"
+    elif not fpcalc_on_path:
+        acoustid_off = "fpcalc not on PATH"
+    else:
+        acoustid_off = None
+    rungs: list[tuple[str, str | None]] = [
+        ("history", None if resolver.history_index else "no Spotify history"),
+        ("acoustid", acoustid_off),
+        ("spotify", None if resolver.spotify_search is not None else "no Spotify credentials"),
+        ("isrc→mbid", None if isrc_on else "no MusicBrainz ISRC index"),
+        ("youtube", None if resolver.youtube_history_index else "no YouTube history"),
+    ]
+    on = [name for name, why in rungs if why is None]
+    off = [f"{name} ({why})" for name, why in rungs if why is not None]
+    summary = "rungs on: " + (", ".join(on) if on else "none")
+    if off:
+        summary += "; off: " + ", ".join(off)
+    return summary
 
 
 class _Status:
@@ -68,6 +106,7 @@ class _Status:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._text = "starting..."
+        self._rungs = "rungs: starting..."
 
     def set(self, text: str) -> None:
         with self._lock:
@@ -76,6 +115,14 @@ class _Status:
     def get(self) -> str:
         with self._lock:
             return self._text
+
+    def set_rungs(self, text: str) -> None:
+        with self._lock:
+            self._rungs = text
+
+    def get_rungs(self) -> str:
+        with self._lock:
+            return self._rungs
 
 
 def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) -> None:
@@ -101,6 +148,9 @@ def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) ->
         live_resolver = _build_live_resolver(store)
         embedding_model = DiscogsEffnetOnnxModel()
         classifier = MtgJamendoClassifier()
+        status.set_rungs(
+            rung_summary(live_resolver, fpcalc_on_path=shutil.which("fpcalc") is not None)
+        )
         status.set("listening for now-playing...")
         run_continuous_capture(
             now_playing_source=SmtcNowPlayingSource(
@@ -153,6 +203,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="node-level analysis pool (default: $MUSIC_INTEL_POOL_DIR, else no pool)",
     )
     args = parser.parse_args(argv)
+    # #326: the same dotenv load as ``cli.main`` -- credentials, the data root
+    # and the MusicBrainz index path set there must reach the tray too. The
+    # host environment wins over the file.
+    load_dotenv(find_dotenv(usecwd=True), override=False)
     try:
         store = open_user_store(args.data_dir, args.pool_dir)
     except PoolNotConfiguredError as exc:
@@ -175,6 +229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         title="music-intel — audio collector",
         menu=pystray.Menu(
             pystray.MenuItem(lambda _item: status.get(), None, enabled=False),
+            pystray.MenuItem(lambda _item: status.get_rungs(), None, enabled=False),
             pystray.MenuItem("Quit", on_quit),
         ),
     )

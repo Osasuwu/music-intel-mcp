@@ -14,23 +14,28 @@ call order across the fakes to pin that down, not just the end result.
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 
 import numpy as np
 
 from music_intel_mcp.capture import AudioFrame, FakeLoopbackCapture
+from music_intel_mcp.identity import InMemoryIsrcMbidIndex, InMemorySpotifyIsrcSource
 from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier, InMemoryEmbeddingModel
 from music_intel_mcp.live_identity import (
     AcoustIdMatch,
     InMemoryAcoustIdSource,
     InMemoryMusicBrainzNameSearchSource,
+    InMemorySpotifySearchSource,
     InMemoryYoutubeHistoryIndex,
     LiveIdentityResolver,
+    SpotifyHistoryIndex,
 )
 from music_intel_mcp.live_pipeline import (
     live_capture_journal_path,
     run_live_capture_spike,
     youtube_near_miss_journal_path,
 )
+from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.nowplaying import InMemoryNowPlayingSource, NowPlayingInfo
 from music_intel_mcp.store import UserStore, load_aliases
 
@@ -702,3 +707,193 @@ def test_run_live_capture_spike_does_not_re_alias_already_aliased_youtube_id(tmp
 
     lines = store.aliases_path.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
+
+
+# --- #326: capture-time aliases + accepted-capture journal ------------------- #
+
+
+def _capture(store, resolver, *, title="Song", artist="Artist", capture=None):
+    return run_live_capture_spike(
+        duration_s=0.05,
+        now_playing_source=InMemoryNowPlayingSource(
+            NowPlayingInfo(title=title, artist=artist, app_id="Spotify.exe")
+        ),
+        live_identity_resolver=resolver,
+        capture=capture or FakeLoopbackCapture(sample_rate=16000, channels=1),
+        embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
+        classifier=InMemoryClassifier(result=ClassifierResult()),
+        store=store,
+        fingerprint_fn=_fake_fingerprint_fn([]),
+        journal_path=live_capture_journal_path(store),
+    )
+
+
+def _history_index(spotify_id="S1"):
+    return SpotifyHistoryIndex.from_events(
+        [
+            ListenEvent(
+                track=TrackRef(name="Song", artist="Artist", spotify_id=spotify_id),
+                played_at=datetime(2026, 1, 1, tzinfo=UTC),
+                source="spotify_extended",
+            )
+        ]
+    )
+
+
+def _journal(store):
+    path = live_capture_journal_path(store)
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_history_rung_capture_keeps_name_key_and_aliases_it_in_the_pool(tmp_path) -> None:
+    """#326 decisions 2 and 5: the record keeps its name: key (a spotify: key
+    would take replay's first-write-wins slot, S1), a pool alias joins it to
+    the history track, and the accepted capture is journaled with its rung."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(history_index=_history_index())
+
+    result = _capture(store, resolver)
+
+    name_key = "name:song\x1fartist"
+    assert result is not None and result.outcome == "ok"
+    assert store.pool_audio_analysis_path(name_key).exists()
+    assert load_aliases(store.pool_aliases_path) == {name_key: "spotify:S1"}
+    assert store.resolve_track_key(name_key) == "spotify:S1"
+    [entry] = _journal(store)
+    assert entry["outcome"] == "accepted"
+    assert entry["track_id"] == name_key
+    assert (entry["raw_title"], entry["raw_artist"]) == ("Song", "Artist")
+    assert entry["level"] == "history"
+    assert entry["rung_errors"] == []
+
+
+def test_history_rung_capture_rejected_by_gate_writes_no_alias(tmp_path) -> None:
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(history_index=_history_index())
+
+    result = _capture(store, resolver, capture=_ScriptedCapture(_tone_frame(800, amplitude=0.0001)))
+
+    assert result is not None and result.outcome == "silent"
+    assert not store.pool_aliases_path.exists()
+    [entry] = _journal(store)
+    assert (entry["outcome"], entry["level"]) == ("silent", "history")
+
+
+def test_repeat_history_capture_is_skipped_not_reanalysed(tmp_path) -> None:
+    """S2 end to end: the alias winner spotify:S1 has no analysis file of its
+    own, yet the second play of the same track must dedupe on the name key's
+    own file."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(history_index=_history_index())
+
+    _capture(store, resolver)
+    second = _capture(store, resolver)
+
+    assert second is not None and second.outcome == "skipped"
+    assert [e["outcome"] for e in _journal(store)] == ["accepted", "accepted"]
+
+
+def test_spotify_search_hit_resolved_deeper_aliases_spotify_key_to_record_key(tmp_path) -> None:
+    """#326 decision 3: history is keyed spotify:, a capture resolved through
+    Spotify search to an mbid is keyed mbid:; the capture links them."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"}),
+        spotify_isrc=InMemorySpotifyIsrcSource({"SP-1": "ISRC-1"}),
+        isrc_index=InMemoryIsrcMbidIndex({"ISRC-1": "M-1"}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "mbid"
+    assert load_aliases(store.pool_aliases_path) == {"spotify:SP-1": "mbid:M-1"}
+
+
+def test_spotify_search_hit_resolved_by_mb_name_aliases_spotify_key_to_record_key(
+    tmp_path,
+) -> None:
+    """The Spotify hit has no ISRC, MB name search finds the mbid: the record is
+    keyed mbid: and history's spotify: key must still be linked to it."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"}),
+        mb_name_search=InMemoryMusicBrainzNameSearchSource({("Song", "Artist"): "M-2"}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None
+    assert (result.identity.level, result.identity.spotify_id) == ("mb_name", "SP-1")
+    assert load_aliases(store.pool_aliases_path) == {"spotify:SP-1": "mbid:M-2"}
+
+
+def test_spotify_search_hit_keyed_spotify_writes_no_alias(tmp_path) -> None:
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"})
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "spotify_search"
+    assert store.pool_audio_analysis_path("spotify:SP-1").exists()
+    assert not store.pool_aliases_path.exists()
+
+
+class _RaisingSpotifySearch:
+    def search(self, *, title: str, artist: str) -> str | None:
+        raise TimeoutError("network down")
+
+
+def test_rung_error_capture_is_kept_and_error_journaled(tmp_path) -> None:
+    """#326 decision 4: a raising rung does not drop the capture."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(spotify_search=_RaisingSpotifySearch())
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.outcome == "ok"
+    [entry] = _journal(store)
+    assert (entry["outcome"], entry["level"]) == ("accepted", "name")
+    assert entry["rung_errors"] == ["spotify_search: TimeoutError"]
+
+
+def test_history_rung_capture_also_aliases_the_youtube_history_id(tmp_path) -> None:
+    """#326 review: the history rung now wins before the youtube rung, so the
+    #170 AC6 youtube alias must follow a history-rung capture too -- else a
+    title the participant played on YouTube and on Spotify stops counting its
+    YouTube plays."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        history_index=_history_index(),
+        youtube_history_index=InMemoryYoutubeHistoryIndex({("Song", "Artist"): "yt-1"}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "history"
+    assert load_aliases(store.aliases_path) == {"youtube:yt-1": "name:song\x1fartist"}
+    assert store.resolve_track_key("youtube:yt-1") == "spotify:S1"
+
+
+def test_deeper_capture_joins_history_through_an_existing_spotify_alias(tmp_path) -> None:
+    """#326 review: the #178 crosswalk already aliased spotify:SP-1 -> mbid:M-0,
+    so the capture's own spotify:SP-1 -> isrc:ISRC-1 alias is refused; the
+    record must still join history, through the key spotify:SP-1 resolves to."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    store.aliases_path.parent.mkdir(parents=True, exist_ok=True)
+    store.aliases_path.write_text(
+        '{"loser": "spotify:SP-1", "winner": "mbid:M-0", "tier": "isrc_crosswalk"}\n',
+        encoding="utf-8",
+    )
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"}),
+        spotify_isrc=InMemorySpotifyIsrcSource({"SP-1": "ISRC-1"}),
+        isrc_index=InMemoryIsrcMbidIndex({}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "isrc"
+    assert store.resolve_track_key("isrc:ISRC-1") == store.resolve_track_key("spotify:SP-1")
+    assert load_aliases(store.pool_aliases_path) == {"isrc:ISRC-1": "mbid:M-0"}

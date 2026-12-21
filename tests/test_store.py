@@ -737,3 +737,48 @@ def test_has_audio_analysis_false_when_alias_winner_never_analysed(tmp_path):
     _write_alias_line(store.aliases_path, loser="name:dup|artist", winner="spotify:never-written")
 
     assert store.has_audio_analysis("name:dup|artist") is False
+
+
+def test_has_audio_analysis_true_for_own_file_when_alias_winner_never_analysed(tmp_path):
+    """#326 (grill S2): a live record keeps its name: key and gets a pool alias
+    name: -> spotify:, whose winner replay may not have captured yet. The
+    loser's own file must still count, or the same track is re-captured and
+    re-inferred on every play."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    store.write_audio_analysis(track_id="name:song\x1fartist", embedding=[1.0], tags={})
+    _write_alias_line(store.pool_aliases_path, loser="name:song\x1fartist", winner="spotify:S")
+
+    assert store.has_audio_analysis("name:song\x1fartist") is True
+
+
+def test_append_analysis_alias_writes_pool_line_and_is_frozen(tmp_path):
+    """#326: collector aliases live with the analyses (the pool when one is
+    configured), and a loser already aliased is never re-aliased."""
+    from music_intel_mcp.store import load_aliases
+
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+
+    assert store.append_analysis_alias("name:a\x1fb", "spotify:S1", tier="t") is True
+    assert store.append_analysis_alias("name:a\x1fb", "spotify:S2", tier="t") is False
+
+    assert load_aliases(tmp_path / "pool" / "aliases.jsonl") == {"name:a\x1fb": "spotify:S1"}
+    assert not (tmp_path / "participant" / "aliases.jsonl").exists()
+
+
+def test_append_analysis_alias_frozen_by_root_alias(tmp_path):
+    """A loser the participant root already aliases (e.g. #178 crosswalk) is
+    not given a competing pool alias."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    _write_alias_line(store.aliases_path, loser="spotify:S", winner="mbid:M")
+
+    assert store.append_analysis_alias("spotify:S", "isrc:I", tier="t") is False
+    assert not (tmp_path / "pool" / "aliases.jsonl").exists()
+
+
+def test_append_analysis_alias_without_pool_writes_root(tmp_path):
+    from music_intel_mcp.store import load_aliases
+
+    store = UserStore(root=tmp_path)
+
+    assert store.append_analysis_alias("name:a\x1fb", "spotify:S", tier="t") is True
+    assert load_aliases(tmp_path / "aliases.jsonl") == {"name:a\x1fb": "spotify:S"}

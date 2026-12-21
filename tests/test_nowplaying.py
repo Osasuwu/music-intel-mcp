@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import UTC, datetime
 
 import pytest
 
@@ -15,7 +16,9 @@ from music_intel_mcp.identity import (
 from music_intel_mcp.live_identity import (
     InMemoryMusicBrainzNameSearchSource,
     LiveIdentityResolver,
+    SpotifyHistoryIndex,
 )
+from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.nowplaying import (
     InMemoryNowPlayingSource,
     NowPlayingInfo,
@@ -123,6 +126,29 @@ def test_select_now_playing_admits_resolvable_browser_session() -> None:
 
     assert result is not None
     assert result.title == "Around the World"
+
+
+def test_select_now_playing_admits_browser_session_matching_own_history() -> None:
+    # #326: the own-history rung is a text rung too; a browser tab playing a
+    # title/artist the participant has played is admitted with no network rung.
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    history = SpotifyHistoryIndex.from_events(
+        [
+            ListenEvent(
+                track=TrackRef(name="Song", artist="Artist", spotify_id="S1"),
+                played_at=datetime(2026, 1, 1, tzinfo=UTC),
+                source="spotify_extended",
+            )
+        ]
+    )
+    resolver = LiveIdentityResolver(history_index=history)
+
+    result = _select_now_playing(candidates, resolver=resolver)
+
+    assert result is not None
+    assert result.title == "Song"
 
 
 # #145 AC2: the gate runs on every 5s poll, so a session-lifetime admission
@@ -389,3 +415,86 @@ def test_process_id_for_app_skips_access_denied_processes_with_none_name(
     pid = np_module._process_id_for_app("Spotify")
 
     assert pid == 100
+
+
+class _FlakySpotifySearch:
+    """Raises on the first call (a transient network failure), answers after."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def search(self, *, title: str, artist: str) -> str | None:
+        self.calls += 1
+        if self.calls == 1:
+            raise TimeoutError("network down")
+        return "SP-1"
+
+
+def test_select_now_playing_retries_a_rejection_caused_by_a_rung_error() -> None:
+    """#326 review: a rung error falls through to level name, a rejection. It
+    says nothing about the tab, so it must not be memoized for the session --
+    a poll after the cooldown resolves again and admits the tab -- while the
+    drop breadcrumb still fires once, not on every poll of the outage."""
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    search = _FlakySpotifySearch()
+    resolver = LiveIdentityResolver(spotify_search=search)
+    memo: dict[tuple[str, str, str], bool | float] = {}
+    drops: list[NowPlayingInfo] = []
+    now = [1000.0]
+
+    first = _select_now_playing(
+        candidates,
+        resolver=resolver,
+        admission_memo=memo,
+        on_drop=drops.append,
+        clock=lambda: now[0],
+    )
+    now[0] += np_module.RUNG_ERROR_RETRY_S
+    second = _select_now_playing(
+        candidates,
+        resolver=resolver,
+        admission_memo=memo,
+        on_drop=drops.append,
+        clock=lambda: now[0],
+    )
+
+    assert first is None
+    assert second is not None and second.title == "Song"
+    assert len(drops) == 1
+
+
+class _DownSpotifySearch:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def search(self, *, title: str, artist: str) -> str | None:
+        self.calls += 1
+        raise TimeoutError("network down")
+
+
+def test_select_now_playing_reports_an_outage_rejection_once_but_keeps_retrying() -> None:
+    """#326 round 2: during an outage the tab is re-resolved once per
+    cooldown, not on every 5 s poll -- each retry may spend Spotify's whole
+    backoff and stall the poll thread."""
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    search = _DownSpotifySearch()
+    resolver = LiveIdentityResolver(spotify_search=search)
+    memo: dict[tuple[str, str, str], bool | float] = {}
+    drops: list[NowPlayingInfo] = []
+    retry = np_module.RUNG_ERROR_RETRY_S
+
+    for t in (0.0, 5.0, retry - 1.0, retry, retry + 5.0, 2 * retry):
+        _select_now_playing(
+            candidates,
+            resolver=resolver,
+            admission_memo=memo,
+            on_drop=drops.append,
+            clock=lambda t=t: t,
+        )
+
+    assert search.calls == 3
+    assert len(drops) == 1

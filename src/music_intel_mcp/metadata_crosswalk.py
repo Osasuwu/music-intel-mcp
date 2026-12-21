@@ -22,7 +22,7 @@ to make).
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -66,6 +66,7 @@ def run_metadata_crosswalk(
     *,
     isrc_index: IsrcMbidIndex,
     spotify_isrc_lookup: Callable[[str], str | None],
+    frozen_losers: Collection[str] = (),
 ) -> CrosswalkResult:
     """Emit ``spotify:<id> -> mbid:<uuid>`` alias lines for history-only keys
     resolvable through ``isrc_index`` (#178 AC1/AC2). ``spotify_isrc_lookup``
@@ -74,7 +75,9 @@ def run_metadata_crosswalk(
     never a live network call.
 
     Idempotent: a ``loser`` already present in ``aliases.jsonl`` is never
-    re-aliased (AC2). Ambiguous ISRC->MBID matches (``lookup_all`` returning
+    re-aliased (AC2), nor is one in ``frozen_losers`` -- the pool aliases a
+    live capture already wrote (#326), which a root alias would override in
+    ``resolve_key``. Ambiguous ISRC->MBID matches (``lookup_all`` returning
     more than one candidate) are reported in ``CrosswalkResult.ambiguous``
     and left unaliased (AC4).
     """
@@ -86,6 +89,8 @@ def run_metadata_crosswalk(
     ambiguous: list[AmbiguousMatch] = []
 
     for key in _history_only_spotify_keys(store, root_aliases=existing):
+        if key in frozen_losers:
+            continue
         spotify_id = key.split(":", 1)[1]
         isrc = spotify_isrc_lookup(spotify_id)
         if not isrc:
