@@ -209,3 +209,16 @@ def test_browser_path_comes_from_the_app_paths_registration_before_path(tmp_path
 def test_browser_path_is_none_when_nothing_registers_it(tmp_path):
     found = resolve_browser_path("chrome.exe", app_path=lambda name: None, which=lambda name: None)
     assert found is None
+
+
+def test_a_registration_whose_file_is_gone_falls_through_to_path(tmp_path):
+    # An uninstalled browser can leave its App Paths key behind.
+    on_path = tmp_path / "bin" / "chrome.exe"
+    on_path.parent.mkdir(parents=True)
+    on_path.write_bytes(b"")
+    found = resolve_browser_path(
+        "chrome.exe",
+        app_path=lambda name: str(tmp_path / "gone" / "chrome.exe"),
+        which=lambda name: str(on_path),
+    )
+    assert found == on_path

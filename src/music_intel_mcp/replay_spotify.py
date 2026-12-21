@@ -210,7 +210,9 @@ class AccountYield:
         ours = self._device_id()
         if state.device_id is None or state.device_id != ours or self._paused:
             return ACCOUNT_BUSY
-        if self._expected and state.track_uris.isdisjoint(self._expected):
+        if not self._expected or state.track_uris.isdisjoint(self._expected):
+            # Before the run's first play nothing is ours: whatever plays on
+            # the replay device was picked by someone else (#325).
             return TAKEOVER
         return None
 
@@ -287,7 +289,11 @@ class SpotifyReplayDriver:
             raise TrackSkipped(MISSING_SPOTIFY_ID)
         self.account.refresh()
         if self.account.reason is not None:
-            raise PlayYielded(self.account.reason)
+            # Before the play nothing of this track is playing, so a takeover
+            # found now did not take this track over: it is the account being
+            # busy, a pure yield that marks no track (#325, decision 6).
+            reason = self.account.reason
+            raise PlayYielded(ACCOUNT_BUSY if reason == TAKEOVER else reason)
         uri = f"spotify:{track.spotify_id}"
         self.account.expect({spotify_track_uri(uri)})
         try:

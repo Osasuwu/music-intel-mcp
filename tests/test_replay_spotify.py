@@ -795,3 +795,31 @@ def test_a_busy_account_is_not_a_takeover():
     assert not is_takeover("account_state_unreadable")
     assert not is_takeover("takeover_repeated: takeover")
     assert not is_takeover(None)
+
+
+def test_something_playing_on_the_replay_device_before_the_first_play_is_a_yield():
+    # #325: nothing is ours before the run's first play, so a track on the
+    # replay device was picked by someone else; replay must not replace it.
+    client = _Client()
+    client.live = PlaybackState(
+        is_playing=True, device_id="dev-1", track_uris=frozenset({"spotify:track:owner-song"})
+    )
+    with pytest.raises(PlayYielded) as raised:
+        _driver(client).play(_t("abc"))
+    assert str(raised.value) == "account_busy"
+    assert client.plays() == []
+
+
+def test_a_takeover_found_before_the_play_is_a_busy_yield_not_a_takeover():
+    # #325 decision 6: the owner took the device over during abc; the next
+    # track has not played, so it yields busy and is not marked taken over.
+    client = _Client()
+    driver = _driver(client)
+    driver.play(_t("abc"))
+    client.live = PlaybackState(
+        is_playing=True, device_id="dev-1", track_uris=frozenset({"spotify:track:owner-song"})
+    )
+    with pytest.raises(PlayYielded) as raised:
+        driver.play(_t("def"))
+    assert str(raised.value) == "account_busy"
+    assert client.plays() == ["spotify:abc"]

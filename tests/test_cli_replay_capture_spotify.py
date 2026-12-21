@@ -163,9 +163,12 @@ def test_a_browser_without_a_known_device_name_needs_one(tmp_path, monkeypatch, 
     assert not devices.called
 
 
-def _run_to_the_replay(tmp_path, monkeypatch, extra: list[str]) -> dict:
+def _run_to_the_replay(
+    tmp_path, monkeypatch, extra: list[str], *, browser: tuple[str, ...] = ("--browser-pid", "4242")
+) -> dict:
     """Run the command up to the replay loop with every Windows and model
-    piece faked; return the keyword arguments the driver and the guards got."""
+    piece faked; return the keyword arguments the driver, the guards and the
+    capture got."""
     import music_intel_mcp.capture as capture_mod
     import music_intel_mcp.inference as inference_mod
     import music_intel_mcp.replay_control as control_mod
@@ -186,7 +189,9 @@ def _run_to_the_replay(tmp_path, monkeypatch, extra: list[str]) -> dict:
     monkeypatch.setattr(spotify_mod, "run_spotify_replay", lambda **kw: [])
     monkeypatch.setattr(guards_mod, "build_replay_guards", guards)
     monkeypatch.setattr(guards_mod, "WindowsToastNotifier", lambda: None)
-    monkeypatch.setattr(capture_mod, "WasapiProcessLoopbackCapture", lambda **kw: None)
+    monkeypatch.setattr(
+        capture_mod, "WasapiProcessLoopbackCapture", lambda **kw: seen.setdefault("capture", kw)
+    )
     monkeypatch.setattr(inference_mod, "DiscogsEffnetOnnxModel", lambda: None)
     monkeypatch.setattr(inference_mod, "MtgJamendoClassifier", lambda: None)
     monkeypatch.setattr(control_mod, "WindowsKeepAwake", lambda: None)
@@ -203,7 +208,7 @@ def _run_to_the_replay(tmp_path, monkeypatch, extra: list[str]) -> dict:
             )
         )
         play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
-        rc = main([*_argv(tmp_path), "--browser-pid", "4242", *extra])
+        rc = main([*_argv(tmp_path), *browser, *extra])
 
     assert rc == 0
     assert not play.called
@@ -224,3 +229,152 @@ def test_the_quiet_resume_wait_defaults_to_30_s(tmp_path, monkeypatch):
 
     assert seen["driver"]["quiet_resume_s"] == 30.0
     assert seen["guards"]["quiet_resume_s"] == 30.0
+
+
+def _fake_launcher(monkeypatch, tmp_path, *, browser=None, error=None) -> dict:
+    """Stand in for the launcher's process side; record what the CLI asked."""
+    import music_intel_mcp.replay_launcher as launcher_mod
+
+    asked: dict = {}
+    exe = tmp_path / "bin" / "chrome.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+
+    def ensure(**kw):
+        asked.update(kw)
+        asked["device"] = kw["find_device"]()
+        if error is not None:
+            raise error
+        return browser
+
+    monkeypatch.setattr(launcher_mod, "resolve_browser_path", lambda exe_name: exe)
+    monkeypatch.setattr(launcher_mod, "ensure_replay_browser", ensure)
+    asked["exe"] = exe
+    return asked
+
+
+def test_launch_captures_the_replay_profiles_root_and_waits_as_long_as_asked(tmp_path, monkeypatch):
+    # #325: --launch hands the launcher the browser, the default replay
+    # profile and --device-wait, and the capture targets the pid it returns.
+    from music_intel_mcp.replay_launcher import ReplayBrowser
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    asked = _fake_launcher(
+        monkeypatch, tmp_path, browser=ReplayBrowser(pid=777, device_id="d1", launched=True)
+    )
+
+    seen = _run_to_the_replay(tmp_path, monkeypatch, ["--device-wait", "45"], browser=("--launch",))
+
+    assert seen["capture"]["target_pid"] == 777
+    assert asked["exe_path"] == asked["exe"]
+    assert asked["profile_dir"] == tmp_path / "local" / "music-intel" / "replay-browser" / "chrome"
+    assert asked["device_wait_s"] == 45.0
+    assert asked["device"] == "d1"
+
+
+def test_launch_uses_the_profile_the_operator_names(tmp_path, monkeypatch):
+    from music_intel_mcp.replay_launcher import ReplayBrowser
+
+    asked = _fake_launcher(
+        monkeypatch, tmp_path, browser=ReplayBrowser(pid=777, device_id="d1", launched=False)
+    )
+
+    _run_to_the_replay(
+        tmp_path,
+        monkeypatch,
+        ["--browser-profile", str(tmp_path / "prof")],
+        browser=("--launch",),
+    )
+
+    assert asked["profile_dir"] == tmp_path / "prof"
+
+
+def test_launch_that_cannot_find_the_browser_plays_nothing(tmp_path, monkeypatch, capsys):
+    import music_intel_mcp.replay_launcher as launcher_mod
+
+    monkeypatch.setattr(launcher_mod, "resolve_browser_path", lambda exe_name: None)
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main([*_argv(tmp_path), "--launch"])
+
+    assert rc == 3
+    assert not play.called
+    assert "--browser-path" in capsys.readouterr().out
+
+
+def test_launch_whose_web_player_never_appears_plays_nothing(tmp_path, monkeypatch, capsys):
+    from music_intel_mcp.replay_launcher import ReplayBrowserError
+
+    _fake_launcher(monkeypatch, tmp_path, error=ReplayBrowserError("no web player in 45s"))
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(200, json={"devices": []})
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main([*_argv(tmp_path), "--launch"])
+
+    assert rc == 3
+    assert not play.called
+    assert "no web player in 45s" in capsys.readouterr().out
+
+
+def test_two_web_players_of_one_name_play_nothing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        router.get("https://api.spotify.com/v1/me/player/devices").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {"id": "daily", "name": "Web Player (Chrome)"},
+                        {"id": "d1", "name": "Web Player (Chrome)"},
+                    ]
+                },
+            )
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main([*_argv(tmp_path), "--browser-pid", "4242"])
+
+    assert rc == 3
+    assert not play.called
+    assert "daily, d1" in capsys.readouterr().out
+
+
+def test_launch_refuses_a_browser_path_other_than_the_browser_exe(tmp_path, monkeypatch, capsys):
+    # #325: the profile and the device name come from --browser-exe, so an
+    # msedge.exe path under the chrome.exe default would wait for nothing.
+    import music_intel_mcp.replay_launcher as launcher_mod
+
+    asked: list = []
+    monkeypatch.setattr(launcher_mod, "ensure_replay_browser", lambda **kw: asked.append(kw))
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
+        rc = main([*_argv(tmp_path), "--launch", "--browser-path", str(tmp_path / "msedge.exe")])
+
+    assert rc == 2
+    assert asked == []
+    assert not play.called
+    assert "--browser-exe chrome.exe" in capsys.readouterr().out

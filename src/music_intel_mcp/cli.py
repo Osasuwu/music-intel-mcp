@@ -1312,7 +1312,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
             "scripts/setup_collector.ps1 and add .scratch/tools to PATH"
         )
 
-    from .automated_playback import DeviceNotFoundError, SpotifyPlaybackClient
+    from .automated_playback import (
+        AmbiguousDeviceError,
+        DeviceNotFoundError,
+        SpotifyPlaybackClient,
+    )
     from .replay_launcher import default_device_name
 
     device_name = args.device_name or default_device_name(args.browser_exe)
@@ -1341,6 +1345,14 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
             resolve_browser_path,
         )
 
+        if args.browser_path and Path(args.browser_path).name.lower() != args.browser_exe.lower():
+            # The profile and the default device name come from --browser-exe:
+            # a different binary would wait for a device that never appears.
+            print(
+                f"replay-capture-spotify: --browser-path {Path(args.browser_path).name} "
+                f"does not match --browser-exe {args.browser_exe}; pass both"
+            )
+            return 2
         exe_path = resolve_browser_path(args.browser_path or args.browser_exe)
         if exe_path is None:
             print(f"replay-capture-spotify: {args.browser_exe} not found; pass --browser-path")
@@ -1382,6 +1394,9 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
             client.resolve_device_id(device_name)
         except DeviceNotFoundError:
             print(f"replay-capture-spotify: device '{device_name}' not found on the account")
+            return 3
+        except AmbiguousDeviceError as exc:
+            print(f"replay-capture-spotify: {exc}")
             return 3
         if args.browser_pid is not None:
             browser_pid = args.browser_pid
@@ -1738,6 +1753,7 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         return 2
 
     from .automated_playback import (
+        AmbiguousDeviceError,
         DeviceNotFoundError,
         SpotifyPlaybackClient,
         TrackSkipped,
@@ -1773,6 +1789,9 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         playback_client.resolve_device_id(args.device_name)
     except DeviceNotFoundError:
         print(f"automated playback: device '{args.device_name}' not found")
+        return 3
+    except AmbiguousDeviceError as exc:
+        print(f"automated playback: {exc}")
         return 3
 
     def on_play(track) -> None:

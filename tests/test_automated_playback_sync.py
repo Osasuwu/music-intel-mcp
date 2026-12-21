@@ -368,3 +368,27 @@ def test_track_duration_s_reads_duration_ms_from_tracks_endpoint():
         duration = client.track_duration_s("spotify:track:AAA")
 
     assert duration == 210.0
+
+
+def test_resolve_device_id_refuses_a_name_two_devices_share():
+    # #325: a daily browser with an open.spotify.com tab registers under the
+    # same name as the replay browser's web player.
+    from music_intel_mcp.automated_playback import AmbiguousDeviceError
+
+    client = _client(device_id=None)
+    with respx.mock(assert_all_called=True) as router:
+        router.get(SPOTIFY_PLAYER_DEVICES_URL).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {"id": "daily", "name": "Web Player (Chrome)"},
+                        {"id": "replay", "name": "Web Player (Chrome)"},
+                    ]
+                },
+            )
+        )
+        with pytest.raises(AmbiguousDeviceError, match="daily, replay"):
+            client.resolve_device_id("Web Player (Chrome)")
+
+    assert client.device_id is None

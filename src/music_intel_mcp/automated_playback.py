@@ -71,6 +71,13 @@ class DeviceNotFoundError(RuntimeError):
     device on the account matches the requested name (#159 AC1)."""
 
 
+class AmbiguousDeviceError(LookupError):
+    """Raised by :meth:`SpotifyPlaybackClient.resolve_device_id` when more
+    than one device on the account has the requested name (#325): two
+    browsers with an open.spotify.com tab both register as "Web Player
+    (Chrome)", and a play must not land on the one nobody captures."""
+
+
 class SpotifyPlayRejected(RuntimeError):
     """Raised by :meth:`SpotifyPlaybackClient.play` when Spotify rejects the
     play with 404 (device gone) or 403 (premium-required / restricted) (#159
@@ -186,11 +193,16 @@ class SpotifyPlaybackClient:
 
         resp = httpx.get(SPOTIFY_PLAYER_DEVICES_URL, headers=self._headers(), timeout=self._timeout)
         resp.raise_for_status()
-        for device in resp.json().get("devices", []):
-            if device.get("name") == device_name:
-                self._device_id = device["id"]
-                return self._device_id
-        raise DeviceNotFoundError(device_name)
+        ids = [d["id"] for d in resp.json().get("devices", []) if d.get("name") == device_name]
+        if not ids:
+            raise DeviceNotFoundError(device_name)
+        if len(ids) > 1:
+            raise AmbiguousDeviceError(
+                f"{len(ids)} devices named '{device_name}' ({', '.join(ids)}); "
+                "close every other Spotify web player"
+            )
+        self._device_id = ids[0]
+        return self._device_id
 
     @property
     def device_id(self) -> str | None:
