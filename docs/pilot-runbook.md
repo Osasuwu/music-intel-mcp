@@ -180,13 +180,14 @@ Judge the result and record it in memory (`~/.claude/projects/<project>/memory/d
 
 ## Spotify ToS exposure: automated playback
 
-Replay drives Spotify playback programmatically via the Web API (`automated-playback`), which sits close to Spotify's terms around automated/bot use of the service. This is a known, accepted risk for the pilot, mitigated by:
+Replay drives Spotify playback programmatically through the Web API (`replay-capture-spotify`, and the older `automated-playback`) and records what plays. Both sit close to Spotify's terms on automated use of the service and on recording its content: either can be grounds for suspending the account. This is a known, accepted risk for the pilot, mitigated by:
 
-- **Dedicated accounts only** — replay never runs on a participant's or the operator's own personal account (see onboarding checklist above), so a ToS action against a replay account has no effect on anyone's real listening history or subscription.
-- **Idle-only** — replay pauses whenever organic music is already playing on the node and only fills genuinely idle time; it is not a background process competing with real usage.
+- **Dedicated accounts for participants** — a participant's replay never runs on their own account (see the onboarding checklist above), so a ToS action against a replay account has no effect on anyone's real listening history or subscription.
+- **The owner's own account, for now (#325)** — the owner's replay runs on his own account until a family-plan replay account is set up. He accepts the exposure: a suspension would hit his own subscription and history. **End condition:** once the family-plan replay account exists, his replay moves to it (`--account` takes that account's id) and this exception ends.
+- **Real listening wins** — replay pauses while the owner's own listening is detected: another device playing on the account (the account yield, #325) or another media session playing on the PC (the SMTC yield, #280). It is not idle-only: it plays whenever it is started and nothing else is playing.
 - **Human pace** — replay advances at roughly real-time (one capture window per track, ~30 tracks/h at the 120 s window), not accelerated or scripted to blast through a queue; it looks like a slow, ordinary listening session, not a scraper.
 
-If a replay account gets flagged or restricted despite this, the mitigation is procedural, not technical: stop `automated-playback` for that account (`automated-playback-consent --revoke` also halts any running session immediately) and re-provision a fresh account from the family plan before resuming that participant's slice.
+If a replay account gets flagged or restricted despite this, the mitigation is procedural, not technical: stop replay for that account (`automated-playback-consent --revoke` makes a running `replay-capture-spotify` stop at its next poll) and re-provision a fresh account from the family plan before resuming that participant's slice.
 
 ## Purpose limitation
 
