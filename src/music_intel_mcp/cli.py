@@ -718,15 +718,13 @@ def _cmd_crosswalk(args: argparse.Namespace) -> int:
     Spotify ISRC cache) -- no live API call at run time."""
     from .metadata_crosswalk import run_metadata_crosswalk
     from .spotify_api import SpotifyApiIsrcSource
-    from .store import load_aliases, resolve_pool_root
+    from .store import load_aliases
 
     index = MusicBrainzIsrcIndex(path=args.mb_index)
     spotify_source = SpotifyApiIsrcSource(data_root=args.data_dir)
 
     # #326: never override a capture alias the tray froze in the pool.
-    pool_aliases_path = UserStore(
-        args.data_dir, pool_root=resolve_pool_root(args.pool_dir)
-    ).pool_aliases_path
+    pool_aliases_path = _open_store(args).pool_aliases_path
     result = run_metadata_crosswalk(
         args.data_dir,
         isrc_index=index,
