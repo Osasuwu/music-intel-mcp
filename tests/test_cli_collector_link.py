@@ -114,6 +114,29 @@ def test_analyze_crosswalk_never_overrides_a_pool_capture_alias(tmp_path, capsys
     assert store.resolve_track_key("spotify:t2") == "isrc:ISRC2"
 
 
+def test_crosswalk_command_never_overrides_a_pool_capture_alias(tmp_path, capsys):
+    """#326 review: the standalone ``crosswalk`` command must honour the same
+    frozen pool aliases as the analyze step, or a later manual run re-routes
+    the tray's spotify:t2 -> isrc:ISRC2 join through a root alias."""
+    root, pool = _collector_participant(tmp_path)
+    store = UserStore(root=root, pool_root=pool)
+    store.append_analysis_alias("spotify:t2", "isrc:ISRC2", tier="collector_spotify_search")
+    index = tmp_path / "isrc_to_mbid.tsv"
+    index.write_text("ISRC2\tmbid-2\n", encoding="utf-8")
+    (root / "spotify_isrc_cache.jsonl").write_text(
+        '{"spotify_id": "t2", "isrc": "ISRC2"}\n', encoding="utf-8"
+    )
+
+    rc = main(
+        ["crosswalk", "--data-dir", str(root), "--pool-dir", str(pool), "--mb-index", str(index)]
+    )
+
+    assert rc == 0
+    assert "crosswalk: wrote 0 alias(es)" in capsys.readouterr().out
+    assert load_aliases(root / "aliases.jsonl") == {}
+    assert store.resolve_track_key("spotify:t2") == "isrc:ISRC2"
+
+
 def test_cli_live_resolver_wires_the_own_history_rung(tmp_path, monkeypatch):
     for name in ("ACOUSTID_API_KEY", "SPOTIFY_CLIENT_ID", "SPOTIFY_CLIENT_SECRET"):
         monkeypatch.delenv(name, raising=False)

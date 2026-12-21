@@ -300,6 +300,10 @@ def run_live_capture_spike(
     # or nothing resolving past the name key, needs no action here -- there
     # is no separate winner key to relate the history match to. Runs only
     # after the RMS/short gate above has confirmed this capture is reliable.
+    # #326: an own-history winner is aliased too. It is the same evidence the
+    # youtube rung itself keys a record on (an exact title/artist match in the
+    # participant's own history), and since it wins before the youtube rung,
+    # skipping it would stop the participant's YouTube plays from counting.
     if (
         identity.level not in ("youtube", "name")
         and live_identity_resolver.youtube_history_index is not None
@@ -308,7 +312,7 @@ def run_live_capture_spike(
             title=now_playing.title, artist=now_playing.artist
         )
         if history_youtube_id:
-            if identity.level in _SCORE_GATED_LEVELS:
+            if identity.level in _SCORE_GATED_LEVELS or identity.level == "history":
                 _append_youtube_history_alias(
                     store, loser=f"youtube:{history_youtube_id}", winner=track_id
                 )
@@ -327,13 +331,22 @@ def run_live_capture_spike(
     # A history-rung hit keeps its name: key (a spotify: key would claim the
     # replay leg's first-write-wins slot for that track) and aliases it to the
     # history track; a Spotify search hit stored under a deeper isrc/mbid key
-    # aliases the Spotify id, which is how history keys it, to that key.
+    # aliases the Spotify id, which is how history keys it, to that key. When
+    # the Spotify id is already aliased (the #178 crosswalk, an earlier
+    # capture), that alias is frozen; the record joins through the key the
+    # Spotify id resolves to instead.
     if identity.level == "history" and identity.history_key is not None:
         store.append_analysis_alias(track_id, identity.history_key, tier=COLLECTOR_HISTORY_TIER)
     elif identity.level in _DEEPER_THAN_SPOTIFY_LEVELS and identity.spotify_id is not None:
-        store.append_analysis_alias(
-            f"spotify:{identity.spotify_id}", track_id, tier=COLLECTOR_SPOTIFY_SEARCH_TIER
-        )
+        spotify_key = f"spotify:{identity.spotify_id}"
+        if not store.append_analysis_alias(
+            spotify_key, track_id, tier=COLLECTOR_SPOTIFY_SEARCH_TIER
+        ):
+            joined_key = store.resolve_track_key(spotify_key)
+            if joined_key not in (spotify_key, store.resolve_track_key(track_id)):
+                store.append_analysis_alias(
+                    track_id, joined_key, tier=COLLECTOR_SPOTIFY_SEARCH_TIER
+                )
 
     # #126 AC1/AC4: dedup purely off the identity waterfall + local store — an
     # already-analyzed track is skipped, no re-inference (the expensive step).

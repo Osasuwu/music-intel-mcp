@@ -856,3 +856,44 @@ def test_rung_error_capture_is_kept_and_error_journaled(tmp_path) -> None:
     [entry] = _journal(store)
     assert (entry["outcome"], entry["level"]) == ("accepted", "name")
     assert entry["rung_errors"] == ["spotify_search: TimeoutError"]
+
+
+def test_history_rung_capture_also_aliases_the_youtube_history_id(tmp_path) -> None:
+    """#326 review: the history rung now wins before the youtube rung, so the
+    #170 AC6 youtube alias must follow a history-rung capture too -- else a
+    title the participant played on YouTube and on Spotify stops counting its
+    YouTube plays."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    resolver = LiveIdentityResolver(
+        history_index=_history_index(),
+        youtube_history_index=InMemoryYoutubeHistoryIndex({("Song", "Artist"): "yt-1"}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "history"
+    assert load_aliases(store.aliases_path) == {"youtube:yt-1": "name:song\x1fartist"}
+    assert store.resolve_track_key("youtube:yt-1") == "spotify:S1"
+
+
+def test_deeper_capture_joins_history_through_an_existing_spotify_alias(tmp_path) -> None:
+    """#326 review: the #178 crosswalk already aliased spotify:SP-1 -> mbid:M-0,
+    so the capture's own spotify:SP-1 -> isrc:ISRC-1 alias is refused; the
+    record must still join history, through the key spotify:SP-1 resolves to."""
+    store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
+    store.aliases_path.parent.mkdir(parents=True, exist_ok=True)
+    store.aliases_path.write_text(
+        '{"loser": "spotify:SP-1", "winner": "mbid:M-0", "tier": "isrc_crosswalk"}\n',
+        encoding="utf-8",
+    )
+    resolver = LiveIdentityResolver(
+        spotify_search=InMemorySpotifySearchSource({("Song", "Artist"): "SP-1"}),
+        spotify_isrc=InMemorySpotifyIsrcSource({"SP-1": "ISRC-1"}),
+        isrc_index=InMemoryIsrcMbidIndex({}),
+    )
+
+    result = _capture(store, resolver)
+
+    assert result is not None and result.identity.level == "isrc"
+    assert store.resolve_track_key("isrc:ISRC-1") == store.resolve_track_key("spotify:SP-1")
+    assert load_aliases(store.pool_aliases_path) == {"isrc:ISRC-1": "mbid:M-0"}

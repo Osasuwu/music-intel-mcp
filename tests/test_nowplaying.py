@@ -415,3 +415,68 @@ def test_process_id_for_app_skips_access_denied_processes_with_none_name(
     pid = np_module._process_id_for_app("Spotify")
 
     assert pid == 100
+
+
+class _FlakySpotifySearch:
+    """Raises on the first call (a transient network failure), answers after."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def search(self, *, title: str, artist: str) -> str | None:
+        self.calls += 1
+        if self.calls == 1:
+            raise TimeoutError("network down")
+        return "SP-1"
+
+
+def test_select_now_playing_retries_a_rejection_caused_by_a_rung_error() -> None:
+    """#326 review: a rung error falls through to level name, a rejection. It
+    says nothing about the tab, so it must not be memoized for the session --
+    the next poll resolves again and admits the tab -- while the drop
+    breadcrumb still fires once, not on every poll of the outage."""
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    search = _FlakySpotifySearch()
+    resolver = LiveIdentityResolver(spotify_search=search)
+    memo: dict[tuple[str, str, str], bool | None] = {}
+    drops: list[NowPlayingInfo] = []
+
+    first = _select_now_playing(
+        candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+    )
+    second = _select_now_playing(
+        candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+    )
+
+    assert first is None
+    assert second is not None and second.title == "Song"
+    assert len(drops) == 1
+
+
+class _DownSpotifySearch:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def search(self, *, title: str, artist: str) -> str | None:
+        self.calls += 1
+        raise TimeoutError("network down")
+
+
+def test_select_now_playing_reports_an_outage_rejection_once_but_keeps_retrying() -> None:
+    candidates = [
+        _candidate(title="Song", artist="Artist", app_id="chrome.exe", is_playing=True),
+    ]
+    search = _DownSpotifySearch()
+    resolver = LiveIdentityResolver(spotify_search=search)
+    memo: dict[tuple[str, str, str], bool | None] = {}
+    drops: list[NowPlayingInfo] = []
+
+    for _ in range(3):
+        _select_now_playing(
+            candidates, resolver=resolver, admission_memo=memo, on_drop=drops.append
+        )
+
+    assert search.calls == 3
+    assert len(drops) == 1

@@ -95,7 +95,7 @@ class SmtcNowPlayingSource:
         drop_log_path: str | Path | None = None,
     ) -> None:
         self._identity_resolver = identity_resolver
-        self._admission_memo: dict[tuple[str, str, str], bool] = {}
+        self._admission_memo: dict[tuple[str, str, str], bool | None] = {}
         self._drop_log_path = (
             Path(drop_log_path)
             if drop_log_path is not None
@@ -195,7 +195,7 @@ def _admission_memo_key(candidate: _SmtcCandidate) -> tuple[str, str, str]:
 def _is_resolvable(
     candidate: _SmtcCandidate,
     resolver: LiveIdentityResolver,
-    admission_memo: dict[tuple[str, str, str], bool],
+    admission_memo: dict[tuple[str, str, str], bool | None],
 ) -> bool:
     """A browser SMTC session's ``app_id`` can't distinguish a music tab from
     any other tab (e.g. a podcast, a video call) playing audio in the same
@@ -212,17 +212,23 @@ def _is_resolvable(
     ``admission_memo`` caches the verdict per ``(title, artist, app_id)`` for
     the session's lifetime (#145 AC2) — this gate runs on every 5s poll, not
     once per track, so without memoization the same browser track would walk
-    the waterfall repeatedly."""
+    the waterfall repeatedly.
+
+    A rejection caused by a rung error (#326: the waterfall falls through to
+    the name level) says nothing about the tab, so it is not memoized: the
+    key is kept with ``None``, which makes the next poll resolve again while
+    the caller still reports the drop only once."""
     key = _admission_memo_key(candidate)
-    if key in admission_memo:
-        return admission_memo[key]
+    cached = admission_memo.get(key)
+    if cached is not None:
+        return cached
     identity = resolver.resolve(
         title=candidate.info.title,
         artist=candidate.info.artist,
         fingerprint=None,
     )
     verdict = identity.level != "name"
-    admission_memo[key] = verdict
+    admission_memo[key] = None if (identity.rung_errors and not verdict) else verdict
     return verdict
 
 
@@ -230,7 +236,7 @@ def _select_now_playing(
     candidates: list[_SmtcCandidate],
     *,
     resolver: LiveIdentityResolver,
-    admission_memo: dict[tuple[str, str, str], bool] | None = None,
+    admission_memo: dict[tuple[str, str, str], bool | None] | None = None,
     on_drop: Callable[[NowPlayingInfo], None] | None = None,
     spotify_stem: str = DEFAULT_SPOTIFY_APP_STEM,
     browser_stems: frozenset[str] = DEFAULT_BROWSER_APP_STEMS,
