@@ -4,14 +4,24 @@ Pieces the ``replay-capture-spotify`` command wires together:
 
 - :class:`SpotifyReplayDriver` -- the :class:`~music_intel_mcp.replay_capture.
   ReplayDriver` over :class:`~music_intel_mcp.automated_playback.
-  SpotifyPlaybackClient`. Before every play it checks that the account is
-  not busy; a 404 from the player re-resolves the device. Every refused play
-  is a :class:`~music_intel_mcp.automated_playback.TrackSkipped`, which the
+  SpotifyPlaybackClient`. A busy account at play time is a yield, not a
+  failure (#325: replay shares the owner's account); a 404 from the player
+  re-resolves the device. Every other refused play is a
+  :class:`~music_intel_mcp.automated_playback.TrackSkipped`, which the
   capture journals as ``play_failed``; the queue requeues it once only when
-  :func:`is_retryable_play_failure` (a stale-device 404, a busy account).
+  :func:`is_retryable_play_failure` (a stale-device 404, a repeated
+  takeover). Near the end of each window it confirms the replay device
+  still plays the track; a miss is a takeover (:func:`is_takeover`), and a
+  track taken over twice in a row is a play failure.
+- :class:`AccountYield` -- polls the account's playback (every
+  :data:`ACCOUNT_POLL_S`) and pauses the run while something other than the
+  replay plays on it, resuming after the account has been quiet for
+  ``quiet_resume_s`` (``--quiet-resume``).
 - :func:`consent_gated` -- the run-control source: ``stop`` once the
   ``replay-capture`` consent is gone or unreadable, else the guards' signal
-  (#280). Run control polls it before every track and every capture read.
+  (#280), which :func:`run_spotify_replay` combines with the account's
+  (:class:`AccountYield`). Run control polls it before every track and
+  every capture read.
 - :func:`run_spotify_replay` -- checks the consent and the account (``GET /me``
   ``id`` against ``--account``) before anything plays, then hands the queue
   to :func:`~music_intel_mcp.replay_capture.process_replay_queue` with the

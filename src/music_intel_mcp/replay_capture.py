@@ -35,8 +35,10 @@ Record contract (#276, grill 2026-11-03):
 - **Ledger.** With ``ledger_path`` set, every play attempt appends one
   :class:`ReplayLedgerEntry` -- every outcome, ``play_failed`` and ``yielded``
   included -- and an empty ``account`` is refused before capture starts. The
-  ledger audits the dedicated replay account's windows; it is not applied to a
-  participant's own history export.
+  ledger audits the replay account's windows; it is not applied to a
+  participant's own history export. While replay runs on the owner's own
+  account (#325), that account's export holds replay plays too; dropping them
+  by the ledger is #329.
 - **Capture route.** ``capture_route`` (:data:`CaptureRoute`) is required. It
   goes on the per-user analysis record (the root record) and on the ``ok``
   journal entry; a pool record gains no field (pool records stay
@@ -177,10 +179,11 @@ class ReplayJournalEntry(BaseModel):
 
 class ReplayLedgerEntry(BaseModel):
     """One JSONL line per replay *play attempt* (#276, grill 2026-11-03 D3b;
-    was one per loop invocation under #167 AC1). It audits the dedicated
-    replay account's windows; an entry without an account is refused. Not
-    applied to participants' history exports any more (D3: with a dedicated
-    account every export row is organic listening)."""
+    was one per loop invocation under #167 AC1). It audits the replay
+    account's windows; an entry without an account is refused. Not applied to
+    participants' history exports any more (D3: with a dedicated account
+    every export row is organic listening). While replay runs on the owner's
+    own account (#325) that does not hold for his export; #329 tracks it."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -681,10 +684,19 @@ def process_replay_queue(
     track up to ``requeue_limit`` times (AC3; ``error`` spends a requeue,
     Пётр 16.11). A ``play_failed`` track is requeued the same way only when
     ``retryable_play_failure`` says its reason is transient (#281: the
-    Spotify driver's stale-device 404 and busy account); without it, never.
-    A ``yielded``
+    Spotify driver's stale-device 404; #325: a repeated takeover); without
+    it, never. A ``yielded``
     track goes to the back of the queue and journals ``requeued`` (reason
     ``yielded``) without spending its requeue (#276); a ``stopped`` one is not requeued.
+
+    Same-account replay (#325): ``pause_reason`` names why run control is
+    paused (the account is busy or unreadable) for its notice and journal;
+    ``confirm_playback`` (passed through ``run_kwargs`` to
+    :func:`run_replay_capture`) checks the replay device still plays the track
+    near the end of the window. ``takeover_yield`` says which yield reasons are
+    takeovers: a track whose previous attempt was taken over, and is taken
+    over again, ends ``play_failed`` with reason :data:`TAKEOVER_REPEATED`
+    instead of yielding forever. Any other outcome resets that count.
 
     Run control (#279): ``control_source`` is wrapped in one
     :class:`~music_intel_mcp.replay_control.RunControl`, polled before each

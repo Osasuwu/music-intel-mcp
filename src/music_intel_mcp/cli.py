@@ -1232,12 +1232,15 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
-    """#281: replay a ``replay-queue`` file on the dedicated Spotify account in
-    the replay browser's web-player tab, capturing each track by per-process
-    loopback on the per-app route (#275). Consent (scope ``replay-capture``)
-    and the account (``GET /me`` ``id`` against ``--account``) are checked
-    before anything plays; consent and the #280 guards are polled throughout.
-    Replay appends no listening events to ``history.jsonl``."""
+    """#281: replay a ``replay-queue`` file on the replay account (for now the
+    owner's own, #325) in the replay browser's web-player tab, capturing each
+    track by per-process loopback on the per-app route (#275). Consent (scope
+    ``replay-capture``) and the account (``GET /me`` ``id`` against
+    ``--account``) are checked before anything plays; consent, the #280
+    guards and the account's own playback are polled throughout, and the
+    owner's listening pauses the replay until the account has been quiet for
+    ``--quiet-resume`` seconds. Replay appends no listening events to
+    ``history.jsonl``."""
     from .replay_spotify import (
         REPLAY_CAPTURE_SCOPE,
         AccountMismatchError,
@@ -2342,7 +2345,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_replay_capture_spotify = sub.add_parser(
         "replay-capture-spotify",
-        help="#281: replay a replay-queue file on the dedicated Spotify account in the "
+        help="#281: replay a replay-queue file on the replay Spotify account in the "
         "replay browser and capture each track by per-process loopback (per-app route)",
     )
     p_replay_capture_spotify.add_argument(
@@ -2353,7 +2356,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay_capture_spotify.add_argument(
         "--account",
         required=True,
-        help="Spotify user id of the dedicated replay account; compared with GET /me "
+        help="Spotify user id of the replay account (for now the owner's own, #325); "
+        "compared with GET /me "
         "before the first play, and a mismatch plays nothing",
     )
     p_replay_capture_spotify.add_argument(
@@ -2373,7 +2377,8 @@ def build_parser() -> argparse.ArgumentParser:
         dest="browser_exe",
         default="chrome.exe",
         help="executable of the replay browser, whose root process is captured "
-        "(default: chrome.exe); must not be a browser the participant listens in",
+        "(default: chrome.exe); without --launch it must not be an instance the "
+        "participant listens in (--launch starts its own profile's instance)",
     )
     launch_or_pid = p_replay_capture_spotify.add_mutually_exclusive_group()
     launch_or_pid.add_argument(
