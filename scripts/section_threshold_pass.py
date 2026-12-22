@@ -21,6 +21,12 @@ confirms it. What the numbers are expected to show, written down before the run:
 - D flags at most a tenth of what R flags, or a tenth of all tracks. More than
   that says that songs of this library differ inside as much as random tracks
   do, and then the yardstick is not the problem.
+
+Outcome on 1,284 stored tracks, 2026-12-22 (R 1.5875, D 1.64 R): the first is
+met (0.2 %, R 12 %). The second failed: near-neighbour splices 2.6 %, splices
+1.3 D apart or more 71 % (55 of 77). The third is met by its second half only:
+38 tracks flagged, a tenth of all is 128 and a tenth of R's flags 34. The owner
+adopted D with the miss on record (#312).
 """
 
 from __future__ import annotations

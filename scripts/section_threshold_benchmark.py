@@ -42,6 +42,10 @@ without the noise. A candidate has to pass all of:
 ``choose`` and ``check`` use different seeds; a candidate is picked on the
 first and reported on the second. Criterion 4's 80 % is not a condition here:
 it is what the rule measures.
+
+Outcome: no candidate met all six. D met all but the second (it found 20 % of
+the tracks with a true gap of 1.3 D or more) and was adopted on 2026-12-22,
+after ``section_threshold_pass.py`` was run on the stored tracks (#312).
 """
 
 from __future__ import annotations
