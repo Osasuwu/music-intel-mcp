@@ -61,6 +61,8 @@ def wired(monkeypatch):
     monkeypatch.setattr("music_intel_mcp.section_probe_offline.YtDlpYouTubeSearch", _Search)
     monkeypatch.setattr("music_intel_mcp.stream_decode.YtDlpStreamDecodeSource", _Decoder)
     monkeypatch.setattr("music_intel_mcp.inference.DiscogsEffnetOnnxModel", _Embedder)
+    # CI need not have yt-dlp or ffmpeg; the preflight has its own test
+    monkeypatch.setattr("music_intel_mcp.stream_decode.missing_stream_decode_tools", lambda: [])
     captured: dict = {}
 
     def fake_run(store, **kwargs):
@@ -109,6 +111,21 @@ def test_offline_command_refuses_a_participant_root_before_reading_a_token(
     rc = main(["section-probe-offline", "--data-dir", str(root)])
 
     assert rc == 2
+    assert _Auth.built == 0
+    assert "store" not in wired
+
+
+def test_offline_command_stops_before_any_track_when_a_tool_is_missing(
+    tmp_path, wired, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        "music_intel_mcp.stream_decode.missing_stream_decode_tools", lambda: ["ffmpeg"]
+    )
+
+    rc = main(["section-probe-offline", "--data-dir", str(tmp_path)])
+
+    assert rc == 2
+    assert "section-probe-offline: missing ffmpeg -- " in capsys.readouterr().out
     assert _Auth.built == 0
     assert "store" not in wired
 

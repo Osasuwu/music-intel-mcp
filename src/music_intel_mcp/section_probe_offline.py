@@ -61,7 +61,7 @@ from .replay_queue import MIN_VALID_PLAYS, _index_events
 from .section_probe import section_probe_dir
 from .shared_store import canonical_track_id, encode_cache_key
 from .store import UserStore, is_participant_root
-from .stream_decode import VideoUnavailableError
+from .stream_decode import VideoUnavailableError, redact_urls
 
 OFFLINE_SAMPLE_SIZE = 2000
 """Domain doc: "2,000 random tracks from the owner's ≥3-play replay population"."""
@@ -560,11 +560,22 @@ def read_offline_journal(store: UserStore) -> dict[str, dict]:
 # drop, a rate limit), so the track itself was never judged.
 _RETRYABLE_REASONS = ("duration_lookup_failed", "search_failed")
 
+# ``unavailable`` reasons that say nothing about the video: ffmpeg could not
+# read the stream (googlevideo answered 403 in bursts during the first full
+# run, 409 of its 527 unavailable tracks, and the videos tried again later
+# decoded), or YouTube asked for a bot check. A removed, private or
+# age-gated video is judged and stays rejected. Matched as substrings so
+# journal lines written before the reason was shortened match too.
+_RETRYABLE_UNAVAILABLE = ("ffmpeg decode failed", "not a bot")
+
 
 def _is_retryable(entry: dict) -> bool:
-    return entry.get("outcome") == "unmatched" and str(entry.get("reason") or "").startswith(
-        _RETRYABLE_REASONS
-    )
+    reason = str(entry.get("reason") or "")
+    if entry.get("outcome") == "unmatched":
+        return reason.startswith(_RETRYABLE_REASONS)
+    if entry.get("outcome") == "unavailable":
+        return any(marker in reason for marker in _RETRYABLE_UNAVAILABLE)
+    return False
 
 
 # --------------------------------------------------------------------------- #
@@ -804,9 +815,8 @@ def format_offline_report(report: OfflineReport) -> str:
     if report.rejected:
         lines.append("  rejected tracks:")
         for entry in report.rejected:
-            lines.append(
-                f"    {entry['track_id']} -- {entry['outcome']} -- {entry.get('reason') or ''}"
-            )
+            reason = redact_urls(str(entry.get("reason") or ""))
+            lines.append(f"    {entry['track_id']} -- {entry['outcome']} -- {reason}")
     lines.append(
         "  not computed yet: window variants, ceilings and baselines, the decision rule, "
         "H3-H6, transfer and route equivalence (#312, later PRs)"

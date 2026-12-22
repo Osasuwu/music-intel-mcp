@@ -20,7 +20,10 @@ import time.
 
 from __future__ import annotations
 
+import importlib.util
 import json
+import re
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -60,6 +63,29 @@ class VideoUnavailableError(RuntimeError):
     since separating those would need parsing yt-dlp's error-message text --
     unwarranted complexity for a locally-run pilot tool where "the extractor
     could not get this video" is already the actionable signal."""
+
+
+_URL_RE = re.compile(r"https?://\S+")
+
+
+def redact_urls(text: str) -> str:
+    """``text`` with every http(s) URL replaced by ``<url>``. A signed
+    googlevideo stream URL carries the requester's IP address and a
+    signature, so it stays out of journals and reports (#312 offline run)."""
+    return _URL_RE.sub("<url>", text)
+
+
+def missing_stream_decode_tools() -> list[str]:
+    """The tools ``YtDlpStreamDecodeSource`` needs that this machine lacks:
+    ``yt-dlp`` (the ``stream-decode`` extra) and ``ffmpeg`` on PATH. Empty when
+    both are present. A command checks this before its first track, so a
+    missing tool stops the run with a message instead of failing every track."""
+    missing = []
+    if importlib.util.find_spec("yt_dlp") is None:
+        missing.append("yt-dlp")
+    if shutil.which("ffmpeg") is None:
+        missing.append("ffmpeg")
+    return missing
 
 
 @runtime_checkable
@@ -135,7 +161,7 @@ class YtDlpStreamDecodeSource:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except yt_dlp.utils.DownloadError as exc:
-            raise VideoUnavailableError(f"{youtube_id}: {exc}") from exc
+            raise VideoUnavailableError(f"{youtube_id}: {redact_urls(str(exc))}") from exc
         stream_url = info["url"]
 
         try:
@@ -155,8 +181,27 @@ class YtDlpStreamDecodeSource:
             # truncated stdout buffer -- _decode_stream_to_pcm's
             # raw.reshape(-1, channels) raises ValueError in that case, the
             # same batch-crash failure mode as the subprocess errors above.
-            raise VideoUnavailableError(f"{youtube_id}: ffmpeg decode failed: {exc}") from exc
+            raise VideoUnavailableError(
+                f"{youtube_id}: ffmpeg decode failed: {_describe_decode_failure(exc)}"
+            ) from exc
         return AudioFrame(samples=samples, sample_rate=self.sample_rate)
+
+
+def _describe_decode_failure(exc: Exception) -> str:
+    """A journal-safe description of an ffmpeg failure: the exit code and
+    ffmpeg's last stderr line, URLs redacted. ``str()`` of a
+    ``CalledProcessError`` would print the whole command, signed URL and all,
+    and say nothing about why ffmpeg failed."""
+    if isinstance(exc, subprocess.CalledProcessError):
+        stderr = exc.stderr or b""
+        if isinstance(stderr, bytes):
+            stderr = stderr.decode("utf-8", errors="replace")
+        lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+        tail = f": {redact_urls(lines[-1])}" if lines else ""
+        return f"exit status {exc.returncode}{tail}"
+    if isinstance(exc, FileNotFoundError):
+        return "ffmpeg not found on PATH"
+    return f"truncated stream ({redact_urls(str(exc))})"
 
 
 def _decode_stream_to_pcm(stream_url: str, *, sample_rate: int, channels: int) -> np.ndarray:

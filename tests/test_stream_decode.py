@@ -31,6 +31,7 @@ from music_intel_mcp.stream_decode import (
     YtDlpStreamDecodeSource,
     decode_and_run_inference,
     journaled_unavailable_track_ids,
+    missing_stream_decode_tools,
     process_stream_decode_queue,
     run_stream_decode_capture,
 )
@@ -149,6 +150,90 @@ def test_ytdlp_source_raises_video_unavailable_when_ffmpeg_decode_fails(monkeypa
 
     with pytest.raises(VideoUnavailableError):
         source.decode("yt-abc123")
+
+
+def _install_fake_yt_dlp(monkeypatch, youtube_dl=None):
+    fake_yt_dlp = types.ModuleType("yt_dlp")
+    fake_yt_dlp.YoutubeDL = youtube_dl or _FakeYoutubeDL
+    fake_utils = types.ModuleType("yt_dlp.utils")
+    fake_utils.DownloadError = type("DownloadError", (Exception,), {})
+    fake_yt_dlp.utils = fake_utils
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake_yt_dlp)
+    return fake_utils.DownloadError
+
+
+def test_ffmpeg_failure_reason_names_ffmpegs_error_without_the_stream_url(monkeypatch):
+    """#312 offline run: the reason journaled for an ffmpeg failure carried the
+    whole command -- a signed stream URL with the requester's IP -- and not
+    ffmpeg's own error. It now carries the exit status and ffmpeg's last
+    stderr line, URLs redacted."""
+    _install_fake_yt_dlp(monkeypatch)
+    stderr = (
+        b"ffmpeg version 9.1\n"
+        b"[https @ 0x1] HTTP error 403 Forbidden\n"
+        b"https://rr1.googlevideo.com/videoplayback?ip=1.2.3.4: "
+        b"Server returned 403 Forbidden (access denied)\n"
+    )
+
+    def _fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(3436169992, cmd, output=b"", stderr=stderr)
+
+    monkeypatch.setattr(subprocess, "run", _fail)
+
+    with pytest.raises(VideoUnavailableError) as info:
+        YtDlpStreamDecodeSource().decode("yt-abc123")
+
+    assert str(info.value) == (
+        "yt-abc123: ffmpeg decode failed: exit status 3436169992: "
+        "<url> Server returned 403 Forbidden (access denied)"
+    )
+
+
+def test_extractor_failure_reason_redacts_urls(monkeypatch):
+    download_error = None
+
+    class _FailingYoutubeDL(_FakeYoutubeDL):
+        def extract_info(self, url, download=False):
+            raise download_error("ERROR: unable to fetch https://www.youtube.com/x?ip=1.2.3.4 now")
+
+    download_error = _install_fake_yt_dlp(monkeypatch, _FailingYoutubeDL)
+
+    with pytest.raises(VideoUnavailableError) as info:
+        YtDlpStreamDecodeSource().decode("yt-abc123")
+
+    assert str(info.value) == "yt-abc123: ERROR: unable to fetch <url> now"
+
+
+@pytest.mark.parametrize(
+    ("has_yt_dlp", "has_ffmpeg", "missing"),
+    [
+        (True, True, []),
+        (False, True, ["yt-dlp"]),
+        (True, False, ["ffmpeg"]),
+        (False, False, ["yt-dlp", "ffmpeg"]),
+    ],
+)
+def test_missing_stream_decode_tools_names_each_absent_tool(
+    monkeypatch, has_yt_dlp, has_ffmpeg, missing
+):
+    import importlib.util
+    import shutil
+
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name, *args, **kwargs):
+        if name == "yt_dlp":
+            return object() if has_yt_dlp else None
+        return real_find_spec(name, *args, **kwargs)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "C:/bin/ffmpeg.exe" if has_ffmpeg and name == "ffmpeg" else None,
+    )
+
+    assert missing_stream_decode_tools() == missing
 
 
 def test_ytdlp_source_raises_video_unavailable_when_stream_is_truncated(monkeypatch):
