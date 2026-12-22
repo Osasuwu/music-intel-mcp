@@ -18,6 +18,11 @@ Every distance is in units of the median 10-NN radius between tracks (r = 1).
     python scripts/section_index_benchmark.py patterns [--tracks 300]
     python scripts/section_index_benchmark.py population [--replicates 4]
     python scripts/section_index_benchmark.py windows [--replicates 4]
+
+Added after the pre-registered run, exploratory (section gap only):
+
+    python scripts/section_index_benchmark.py counts --replicates 20 --seed 101
+    python scripts/section_index_benchmark.py sensitivity
 """
 
 from __future__ import annotations
@@ -522,9 +527,59 @@ def run_windows(replicates: int, seed: int, m: int) -> None:
         )
 
 
+def _count_run(args: tuple[float, int, int]) -> tuple[float, int, int]:
+    prevalence, m, seed = args
+    rng = np.random.default_rng([seed, 77])
+    tracks, strong = make_population(m, prevalence, rng)
+    blocks = [_block_means(x) for x in tracks]
+    phi = pooled_phi(blocks)
+    flags = _bh([section_gap(b, phi)[0] for b in blocks])
+    return prevalence, int((flags & strong).sum()), int((flags & ~strong).sum())
+
+
+def run_counts(replicates: int, seed: int, m: int) -> None:
+    """Flagged tracks per sample: what H3's "at least k tracks" bar has to beat."""
+    grid = [(pv, m, seed + r) for pv in (0.0, 0.01) for r in range(replicates)]
+    with ProcessPoolExecutor() as pool:
+        runs = list(pool.map(_count_run, grid))
+    print(f"Section gap, BH at q = {Q}, {replicates} samples of {m} tracks: flagged per sample")
+    print("  no heterogeneous track:", sorted(f for pv, _, f in runs if pv == 0))
+    some = [(h, f) for pv, h, f in runs if pv > 0]
+    print(f"  {round(0.01 * m)} heterogeneous: in all", sorted(h + f for h, f in some))
+    print("    real", sorted(h for h, _ in some), "false", sorted(f for _, f in some))
+
+
+def _sensitivity_run(args: tuple[float, float]) -> tuple[float, float, float, list[float]]:
+    global PENALTY
+    PENALTY, rho = args
+    rng = np.random.default_rng([5, int(rho * 10)])
+
+    def track(pattern: str, theta: float) -> np.ndarray:
+        return _block_means(make_track(pattern, theta, rho, 1.0, rng))
+
+    phi = pooled_phi([track(p, t) for p, t in [("flat", 0.0), ("song", 0.6)] * 60])
+    cells = [("flat", 0.0), ("song", 0.6), ("halves", 1.0)]
+    cells += [(p, 2.0) for p in ("halves", "ABAB", "break", "verse", "song")]
+    shares = [
+        np.mean([section_gap(track(p, t), phi)[0] <= Q for _ in range(200)]) for p, t in cells
+    ]
+    return PENALTY, rho, phi, [float(x) for x in shares]
+
+
+def run_sensitivity() -> None:
+    print("Section gap, sigma 1, share flagged at raw p <= 0.05, 200 tracks per cell")
+    print("penalty rho  phi | flat 0, song 0.6, halves 1 | halves, ABAB, break, verse, song at 2")
+    with ProcessPoolExecutor() as pool:
+        grid = [(p, r) for p in (1.0, 2.0, 3.0, 4.0) for r in (0.5, 0.8)]
+        for penalty, rho, phi, x in pool.map(_sensitivity_run, grid):
+            a, b = (" ".join(f"{v:.2f}" for v in part) for part in (x[:3], x[3:]))
+            print(f"{penalty:5} {rho:5} {phi:.2f} | {a} | {b}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("run", choices=("floor", "patterns", "population", "windows"))
+    runs = ("floor", "patterns", "population", "windows", "counts", "sensitivity")
+    parser.add_argument("run", choices=runs)
     parser.add_argument("--tracks", type=int, default=300, help="tracks per pattern cell")
     parser.add_argument("--replicates", type=int, default=4, help="synthetic samples")
     parser.add_argument("--sample-size", type=int, default=1300)
@@ -536,8 +591,12 @@ def main() -> None:
         run_patterns(args.tracks, args.seed)
     elif args.run == "population":
         run_population(args.replicates, args.seed, args.sample_size)
-    else:
+    elif args.run == "windows":
         run_windows(args.replicates, args.seed, args.sample_size)
+    elif args.run == "counts":
+        run_counts(args.replicates, args.seed, args.sample_size)
+    else:
+        run_sensitivity()
 
 
 if __name__ == "__main__":
