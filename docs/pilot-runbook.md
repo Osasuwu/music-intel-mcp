@@ -159,7 +159,7 @@ What the operator does:
    - **Stopping and resuming.** It can be stopped at any time. Rerun it with the same `--sample-size` and `--seed` to resume: it skips every track already in `section_probe/offline_journal.jsonl`, except the ones whose duration lookup or YouTube search failed (a network drop, a rate limit) or whose stream ffmpeg could not read, or YouTube held for a bot check. It retries those. YouTube refuses streams in bursts: on the first full run 409 of 2,000 tracks failed that way, and the few tried again a day later decoded. After a run with many `unavailable` tracks, rerun it.
    - **Disk.** It needs about 6 GB for 2,000 tracks.
 3. **Run the live stage** on the same root, about 7 replay hours over 1–2 nights. Nothing the probe writes goes to the pool.
-4. **Read the report and apply the rule as written.** It gives three results:
+4. **Read the report and apply the rule as written.** Before any track is reported as heterogeneous, read the block correlation and the noise next to the kNN radius: with a high correlation, few flags mean a weak test, not uniform music. The report gives three results:
    - **The window.** The cheapest variant that passes, or full-track capture when none does.
    - **Transfer.** Whether that choice transfers to the live route.
    - **Route equivalence.** Whether YouTube is equivalent to replay for filling the pool.
