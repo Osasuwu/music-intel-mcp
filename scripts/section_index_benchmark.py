@@ -23,6 +23,7 @@ Added after the pre-registered run, exploratory (section gap only):
 
     python scripts/section_index_benchmark.py counts --replicates 20 --seed 101
     python scripts/section_index_benchmark.py sensitivity
+    python scripts/section_index_benchmark.py blocks  # main's statistic, longer blocks
 """
 
 from __future__ import annotations
@@ -576,9 +577,42 @@ def run_sensitivity() -> None:
             print(f"{penalty:5} {rho:5} {phi:.2f} | {a} | {b}")
 
 
+BLOCK_LENGTHS = (5, 10, 15)  # patches: ~10 s (main), ~20 s, ~30 s
+
+
+def _block_length_cell(rho: float) -> list[tuple[str, float, list[float]]]:
+    rng = np.random.default_rng([6, int(rho * 10)])
+    rows = []
+    for pattern, theta in [("flat", 0.0), ("song", 0.6), ("halves", 2.0), ("ABAB", 2.0)]:
+        hits = np.zeros(len(BLOCK_LENGTHS))
+        for _ in range(300):
+            x = make_track(pattern, theta, rho, 1.0, rng)
+            gate = float(_max_segment_distance(_block_means(x))) > RADIUS
+            for i, size in enumerate(BLOCK_LENGTHS):
+                n = len(x) // size
+                b = x[: n * size].reshape(n, size, -1).mean(axis=1)
+                hits[i] += gate and permutation_p(b, rng, 1000)[0] <= Q
+        rows.append((pattern, theta, [float(h) / 300 for h in hits]))
+    return rows
+
+
+def run_blocks() -> None:
+    print("Split-point test and radius gate, sigma 1, share flagged at raw p <= 0.05, 300 tracks")
+    print("rho  pattern theta | blocks of ~10 s (main), ~20 s, ~30 s")
+    grid = (0.0, 0.5, 0.8, 0.9)
+    with ProcessPoolExecutor() as pool:
+        for rho, rows in zip(grid, pool.map(_block_length_cell, grid), strict=True):
+            for pattern, theta, x in rows:
+                print(f"{rho:3}  {pattern:7} {theta:3} | " + " ".join(f"{v:.2f}" for v in x))
+    for size in BLOCK_LENGTHS:
+        n = int(240 / PATCH_S) // size
+        need = attainable_floor(n) / Q
+        print(f"4-minute track, {n} blocks: floor {attainable_floor(n):.2g}, BH need {need:.1%}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    runs = ("floor", "patterns", "population", "windows", "counts", "sensitivity")
+    runs = ("floor", "patterns", "population", "windows", "counts", "sensitivity", "blocks")
     parser.add_argument("run", choices=runs)
     parser.add_argument("--tracks", type=int, default=300, help="tracks per pattern cell")
     parser.add_argument("--replicates", type=int, default=4, help="synthetic samples")
@@ -595,8 +629,10 @@ def main() -> None:
         run_windows(args.replicates, args.seed, args.sample_size)
     elif args.run == "counts":
         run_counts(args.replicates, args.seed, args.sample_size)
-    else:
+    elif args.run == "sensitivity":
         run_sensitivity()
+    else:
+        run_blocks()
 
 
 if __name__ == "__main__":
