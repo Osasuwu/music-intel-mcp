@@ -1581,9 +1581,11 @@ def _cmd_section_probe_report(args: argparse.Namespace) -> int:
     from .section_probe_report import format_window_report, load_offline_rows, window_report
 
     print(format_offline_report(offline_report(store), aggregates_only=True))
+    rows, unreadable = load_offline_rows(store)
+    print(f"  stored tracks read: {len(rows)}; unreadable files: {unreadable}")
     try:
         report = window_report(
-            load_offline_rows(store),
+            rows,
             progress=lambda name: print(f"measuring {name}", file=sys.stderr, flush=True),
         )
     except ValueError as exc:

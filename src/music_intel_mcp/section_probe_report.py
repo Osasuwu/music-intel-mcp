@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import json
 import math
+import zipfile
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -26,6 +28,7 @@ import numpy as np
 from scipy.cluster.hierarchy import fcluster, linkage
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import squareform
+from scipy.stats import hypergeom
 
 from .section_probe import (
     BLOCK_PATCHES,
@@ -53,7 +56,12 @@ DISPLACED_MAX_STEEP = 0.025
 """Criterion 1 when the share rises by more than 1 pp from 1,000 to 2,000."""
 DISPLACED_MAX_RISE = 0.01
 CURVE_SIZES = (300, 1000, 2000)
-CURVE_DRAWS = 20
+RULE_SIZE = 2000
+"""The sample the rule was written for."""
+
+SAME_RECORDING = 0.10
+"""Two tracks closer than this share of the median nearest-neighbour distance
+hold the same recording, like two that were matched to one video."""
 
 KNN_K = 10
 KNN_MIN_OF_CEILING = 0.75
@@ -79,12 +87,19 @@ SAME_COST = 0.01
 START_ANCHORED = ("A30", "A60", "A120")
 
 OPEN_POINTS = (
-    "criterion 1, N: fewer than 2,000 stored tracks cannot show the rise from 1,000 to "
-    "2,000. Default: the share at all tracks decides; at most 2.5 % passes and above 5 % "
-    "fails either way, between them the verdict depends on the missing tracks.",
+    "criterion 1, N: the rule speaks of 2,000 tracks and the stored ones are fewer. "
+    "Default: the share is projected to 2,000 with its rise over the last doubling of N, "
+    "and that rise sets the limit (2.5 % above 1 pp, else 5 %). Others: the share at all "
+    "stored tracks against 5 %, and against 2.5 %.",
+    "criterion 1, the same recording twice: default, as the text says, any other track is "
+    "a neighbour, so two copies of one recording are both displaced by every window. "
+    "Other reading: copies (one video, or closer than 10 % of the median nearest-neighbour "
+    "distance) are not each other's neighbours.",
     "criterion 2, neighbours: default, V's neighbours among the V vectors against F's "
     "among the F vectors, as in a pool captured with V. Other reading: V's neighbours "
     "among the F vectors.",
+    "criterion 2, ceiling: default, one half of the blocks against the other. Other "
+    "reading: each half against F, the comparison V gets; that ceiling is higher.",
     "criterion 3, communities: default, Ward clustering cut at K; a track changed when "
     "its community is not the one matched to its F community (best one-to-one matching). "
     "Other reading: average linkage.",
@@ -95,7 +110,9 @@ OPEN_POINTS = (
     "cost: seconds listened to inside the window, as if replay could seek. Without seek "
     "a window costs the time to its end. Of windows equal in cost (within 1 %), the one "
     "that ends first is taken.",
-    "adaptive gain: track gain, since the window gain would depend on the stop.",
+    "adaptive gain: track gain, since the window gain would depend on the stop. F has "
+    "track gain too, so this favours the adaptive variant; the fixed windows' numbers at "
+    "track gain are printed beside.",
 )
 
 
@@ -113,6 +130,7 @@ class ProbeRows:
     window_index: dict[str, np.ndarray]
     mean64: np.ndarray
     duration_s: float
+    video: str | None = None
 
 
 def load_probe_rows(path: Path) -> ProbeRows:
@@ -133,11 +151,19 @@ def load_probe_rows(path: Path) -> ProbeRows:
         window_index=index,
         mean64=_mean(hop64),
         duration_s=float(meta["decoded_duration_s"]),
+        video=meta.get("youtube_id"),
     )
 
 
-def load_offline_rows(store: UserStore) -> list[ProbeRows]:
-    return [load_probe_rows(p) for p in sorted(offline_dir(store).glob("*.npz"))]
+def load_offline_rows(store: UserStore) -> tuple[list[ProbeRows], int]:
+    """Every stored track that can be read, and how many files cannot."""
+    rows, unreadable = [], 0
+    for path in sorted(offline_dir(store).glob("*.npz")):
+        try:
+            rows.append(load_probe_rows(path))
+        except (OSError, EOFError, KeyError, ValueError, zipfile.BadZipFile):
+            unreadable += 1
+    return rows, unreadable
 
 
 def _mean(rows: np.ndarray) -> np.ndarray:
@@ -159,47 +185,67 @@ def _without_self(distance: np.ndarray) -> np.ndarray:
     return out
 
 
-def displaced(variant: np.ndarray, full: np.ndarray, full_distance: np.ndarray) -> np.ndarray:
-    """Criterion 1, per track: is V farther from its own F than F is from the
-    nearest other F? ``full_distance`` is F's distance matrix, inf on the
-    diagonal."""
-    return np.linalg.norm(variant - full, axis=1) > full_distance.min(axis=1)
-
-
-def displaced_curve(
-    variant: np.ndarray, full: np.ndarray, full_distance: np.ndarray, rng: np.random.Generator
-) -> dict[int, float]:
-    """Displaced share at N = 300, 1,000 and 2,000 (mean over random subsamples),
-    as far as there are tracks, and at all tracks."""
-    n = len(full)
+def closer_tracks(variant: np.ndarray, full: np.ndarray, full_distance: np.ndarray) -> np.ndarray:
+    """Criterion 1, per track: how many other F lie nearer to its F than its own
+    V does. A track is displaced when there is at least one. ``full_distance`` is
+    F's distance matrix, inf on the diagonal."""
     own = np.linalg.norm(variant - full, axis=1)
-    curve = {}
-    for size in CURVE_SIZES:
-        if size < n:
-            shares = []
-            for _ in range(CURVE_DRAWS):
-                pick = rng.choice(n, size, replace=False)
-                shares.append((own[pick] > full_distance[np.ix_(pick, pick)].min(axis=1)).mean())
-            curve[size] = float(np.mean(shares))
-    curve[n] = float((own > full_distance.min(axis=1)).mean())
-    return curve
+    return (full_distance < own[:, None]).sum(axis=1)
 
 
-def displaced_limit(curve: Mapping[int, float]) -> float | None:
-    """Criterion 1's threshold: 5 %, or 2.5 % when the share rises by more than
-    1 pp from 1,000 to 2,000 tracks. None when 2,000 tracks are not there."""
-    if 2000 not in curve:
-        return None
-    return DISPLACED_MAX_STEEP if curve[2000] - curve[1000] > DISPLACED_MAX_RISE else DISPLACED_MAX
+def displaced_share(closer: np.ndarray, size: int) -> float:
+    """The displaced share to expect in a random sample of ``size`` of these
+    tracks: the chance that at least one closer track is in it, on average."""
+    n = len(closer)
+    return float(1.0 - hypergeom.pmf(0, n - 1, closer, size - 1).mean())
 
 
-def rise_per_doubling(curve: Mapping[int, float]) -> float | None:
-    """How much the displaced share grows when the tracks double, from the
-    smallest and the largest N. None with a single N."""
-    low, high = min(curve), max(curve)
-    if low == high:
-        return None
-    return (curve[high] - curve[low]) / math.log2(high / low)
+@dataclass(frozen=True)
+class Displacement:
+    """Criterion 1's share over the number of tracks. ``rise`` is what it gained
+    over the last doubling, ``at_rule_size`` the share at 2,000 tracks: measured
+    when they are there, else projected with that rise."""
+
+    curve: dict[int, float]
+    rise: float
+    at_rule_size: float
+
+    @property
+    def interval(self) -> tuple[float, float]:
+        """95 % Wilson interval of the share at all tracks, taken as independent."""
+        n, p, z = max(self.curve), self.share, 1.96
+        middle = p + z * z / (2 * n)
+        half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n))
+        scale = 1 + z * z / n
+        return (middle - half) / scale, (middle + half) / scale
+
+    @property
+    def share(self) -> float:
+        return self.curve[max(self.curve)]
+
+    @property
+    def limit(self) -> float:
+        return DISPLACED_MAX_STEEP if self.rise > DISPLACED_MAX_RISE else DISPLACED_MAX
+
+
+def displacement(closer: np.ndarray) -> Displacement:
+    n = len(closer)
+    curve = {size: displaced_share(closer, size) for size in CURVE_SIZES if size < n}
+    curve[n] = displaced_share(closer, n)
+    end = min(n, RULE_SIZE)
+    share = displaced_share(closer, end)
+    rise = share - displaced_share(closer, end // 2)
+    return Displacement(curve, rise, min(1.0, share + rise * math.log2(RULE_SIZE / end)))
+
+
+def same_recording(full_distance: np.ndarray, videos: Sequence[str | None]) -> np.ndarray:
+    """Pairs of tracks that hold one recording: matched to the same video, or
+    nearly the same F."""
+    limit = SAME_RECORDING * float(np.median(full_distance.min(axis=1)))
+    names = np.array([v or "" for v in videos])
+    pairs = (full_distance < limit) | ((names[:, None] == names) & (names != ""))
+    np.fill_diagonal(pairs, False)
+    return pairs
 
 
 def nearest(distance: np.ndarray, k: int = KNN_K) -> np.ndarray:
@@ -262,39 +308,45 @@ def adaptive_stop(track: np.ndarray, tolerance: float) -> int:
 
 @dataclass(frozen=True)
 class VariantResult:
-    """One window variant. ``cosine`` holds the displaced share and the kNN
-    share of the ceiling on unit vectors."""
+    """One window variant. The ``of_ceiling`` numbers are criterion 2's kNN
+    overlap over the ceiling: as the default reads it, with the ceiling taken
+    against F, and with every neighbour looked up among the F vectors."""
 
     name: str
     hours_per_1000: float
     hours_without_seek: float
-    curve: dict[int, float]
+    displacement: Displacement
+    displacement_apart: Displacement
     random_displaced: float
     overlap: float
     of_ceiling: float
+    of_ceiling_to_full: float
     of_ceiling_in_f: float
     random_of_ceiling: float
     change: dict[int, float]
     change_ratio: dict[int, float]
+    change_ratio_range: tuple[float, float]
     change_ratio_average: float
     retention: WindowRetention
     heterogeneous_displaced: int
+    heterogeneous_displaced_apart: int
     cosine_displaced: float
     cosine_of_ceiling: float
+    track_gain_displaced: float
+    track_gain_of_ceiling: float
     gain_shift: float
     ari: float
-
-    @property
-    def displaced_share(self) -> float:
-        return self.curve[max(self.curve)]
 
 
 @dataclass(frozen=True)
 class Reading:
     """One way to read the rule. The defaults are :data:`OPEN_POINTS`'s.
-    ``displaced_max`` counts only while :func:`displaced_limit` has no answer."""
+    ``displaced_max``: judge the share at all stored tracks against this limit
+    instead of the projection to 2,000."""
 
-    displaced_max: float = DISPLACED_MAX
+    displaced_max: float | None = None
+    copies_apart: bool = False
+    ceiling_to_full: bool = False
     neighbours_in_f: bool = False
     average_linkage: bool = False
     adaptive: str = "AD10"
@@ -302,18 +354,32 @@ class Reading:
     seek: bool = True
 
 
+def passes_displacement(result: VariantResult, reading: Reading) -> bool:
+    d = result.displacement_apart if reading.copies_apart else result.displacement
+    if reading.displaced_max is not None:
+        return d.share <= reading.displaced_max
+    return d.at_rule_size <= d.limit
+
+
+def passes_neighbours(result: VariantResult, reading: Reading) -> bool:
+    if reading.neighbours_in_f:
+        return result.of_ceiling_in_f >= KNN_MIN_OF_CEILING
+    if reading.ceiling_to_full:
+        return result.of_ceiling_to_full >= KNN_MIN_OF_CEILING
+    return result.of_ceiling >= KNN_MIN_OF_CEILING
+
+
+def passes_communities(result: VariantResult, reading: Reading) -> bool:
+    if reading.average_linkage:
+        return result.change_ratio_average <= COMMUNITY_MAX_RATIO
+    return result.change_ratio[COMMUNITY_SIZES[0]] <= COMMUNITY_MAX_RATIO
+
+
 def passes(result: VariantResult, reading: Reading) -> bool:
-    of_ceiling = result.of_ceiling_in_f if reading.neighbours_in_f else result.of_ceiling
-    ratio = (
-        result.change_ratio_average
-        if reading.average_linkage
-        else result.change_ratio[COMMUNITY_SIZES[0]]
-    )
-    limit = displaced_limit(result.curve)
     return (
-        result.displaced_share <= (reading.displaced_max if limit is None else limit)
-        and of_ceiling >= KNN_MIN_OF_CEILING
-        and ratio <= COMMUNITY_MAX_RATIO
+        passes_displacement(result, reading)
+        and passes_neighbours(result, reading)
+        and passes_communities(result, reading)
         and (not reading.h3 or result.retention.passes)
     )
 
@@ -348,7 +414,10 @@ class WindowReport:
     tracks: int
     skipped: int
     full_hours_per_1000: float
+    copies: int
+    one_video: int
     ceiling: float
+    ceiling_to_full: float
     ceiling_cosine: float
     split_half_distance: float
     hop_shift: float
@@ -407,13 +476,16 @@ def window_report(
             f"{n} usable offline tracks; the rule gives no conclusion below "
             f"{OFFLINE_PRELIMINARY_MIN_VALID}"
         )
-    curve_rng, draw_rng, ari_rng = (np.random.default_rng([seed, i]) for i in range(3))
+    draw_rng, ari_rng = (np.random.default_rng([seed, i]) for i in range(2))
 
     full = np.stack([_mean(t.track) for t in usable])
     between = _without_self(distance_matrix(full, full))
     full_near = nearest(between)
     full_groups = communities(between)
     full_groups_average = communities(between, "average")
+    copies = same_recording(between, [t.video for t in usable])
+    between_apart = np.where(copies, np.inf, between)
+    videos = Counter(t.video for t in usable if t.video)
     unit_full = _unit(full)
     unit_between = _without_self(distance_matrix(unit_full, unit_full))
     unit_near = nearest(unit_between)
@@ -426,15 +498,13 @@ def window_report(
 
     ceiling = ceiling_of(first, second)
     ceiling_cosine = ceiling_of(_unit(first), _unit(second))
-    # The other reading of criterion 2 looks up both sides among the F vectors.
-    ceiling_in_f = float(
-        np.mean(
-            [
-                neighbour_overlap(nearest(distance_matrix(h, full)), full_near)
-                for h in (first, second)
-            ]
-        )
-    )
+    own_space = [
+        neighbour_overlap(nearest(distance_matrix(h, h)), full_near) for h in (first, second)
+    ]
+    in_f_space = [
+        neighbour_overlap(nearest(distance_matrix(h, full)), full_near) for h in (first, second)
+    ]
+    ceiling_to_full, ceiling_in_f = float(np.mean(own_space)), float(np.mean(in_f_space))
 
     tracks = {str(i): t.track for i, t in enumerate(usable)}
     correlation = block_correlation(tracks.values())
@@ -457,7 +527,12 @@ def window_report(
         progress(name)
         v = np.stack([_mean(w) for w in windows])
         inside = distance_matrix(v, v)
-        of_ceiling = _ratio(neighbour_overlap(nearest(inside), full_near), ceiling)
+        overlap = neighbour_overlap(nearest(inside), full_near)
+        closer = closer_tracks(v, full, between)
+        closer_apart = closer_tracks(v, full, between_apart)
+        track_gain_overlap = neighbour_overlap(
+            nearest(distance_matrix(at_track_gain, at_track_gain)), full_near
+        )
         in_f = neighbour_overlap(nearest(distance_matrix(v, full)), full_near)
         groups = communities(inside)
         change = {k: community_change(full_groups[k], groups[k]) for k in COMMUNITY_SIZES}
@@ -467,7 +542,7 @@ def window_report(
         )
         # The baseline: as many patches as the window has, drawn from the track.
         budgets = [min(len(w), len(t.track)) for w, t in zip(windows, usable, strict=True)]
-        random_change = {k: 0.0 for k in COMMUNITY_SIZES}
+        random_changes: dict[int, list[float]] = {k: [] for k in COMMUNITY_SIZES}
         random_average = random_displaced = random_overlap = 0.0
         for _ in range(draws):
             r = np.stack(
@@ -479,7 +554,7 @@ def window_report(
             apart = distance_matrix(r, r)
             drawn = communities(apart)
             for k in COMMUNITY_SIZES:
-                random_change[k] += community_change(full_groups[k], drawn[k]) / draws
+                random_changes[k].append(community_change(full_groups[k], drawn[k]))
             random_average += (
                 community_change(
                     full_groups_average[COMMUNITY_SIZES[0]],
@@ -487,21 +562,29 @@ def window_report(
                 )
                 / draws
             )
-            random_displaced += float(displaced(r, full, between).mean()) / draws
+            random_displaced += float((closer_tracks(r, full, between) > 0).mean()) / draws
             random_overlap += neighbour_overlap(nearest(apart), full_near) / draws
+        random_change = {k: float(np.mean(v)) for k, v in random_changes.items()}
+        low, high = np.percentile(random_changes[COMMUNITY_SIZES[0]], (5, 95))
         unit = _unit(v)
         return VariantResult(
             name=name,
             hours_per_1000=seconds * 1000 / 3600,
             hours_without_seek=seconds_without_seek * 1000 / 3600,
-            curve=displaced_curve(v, full, between, curve_rng),
+            displacement=displacement(closer),
+            displacement_apart=displacement(closer_apart),
             random_displaced=random_displaced,
-            overlap=of_ceiling * ceiling,
-            of_ceiling=of_ceiling,
+            overlap=overlap,
+            of_ceiling=_ratio(overlap, ceiling),
+            of_ceiling_to_full=_ratio(overlap, ceiling_to_full),
             of_ceiling_in_f=_ratio(in_f, ceiling_in_f),
             random_of_ceiling=_ratio(random_overlap, ceiling),
             change=change,
             change_ratio={k: _ratio(change[k], random_change[k]) for k in COMMUNITY_SIZES},
+            change_ratio_range=(
+                _ratio(change[COMMUNITY_SIZES[0]], float(high)),
+                _ratio(change[COMMUNITY_SIZES[0]], float(low)),
+            ),
             change_ratio_average=_ratio(average, random_average),
             retention=window_retention(
                 index,
@@ -509,11 +592,14 @@ def window_report(
                 yardstick=yardstick,
                 correlation=correlation,
             ),
-            heterogeneous_displaced=int((displaced(v, full, between) & flagged).sum()),
-            cosine_displaced=float(displaced(unit, unit_full, unit_between).mean()),
+            heterogeneous_displaced=int(((closer > 0) & flagged).sum()),
+            heterogeneous_displaced_apart=int(((closer_apart > 0) & flagged).sum()),
+            cosine_displaced=float((closer_tracks(unit, unit_full, unit_between) > 0).mean()),
             cosine_of_ceiling=_ratio(
                 neighbour_overlap(nearest(distance_matrix(unit, unit)), unit_near), ceiling_cosine
             ),
+            track_gain_displaced=float((closer_tracks(at_track_gain, full, between) > 0).mean()),
+            track_gain_of_ceiling=_ratio(track_gain_overlap, ceiling),
             gain_shift=float(np.median(np.linalg.norm(v - at_track_gain, axis=1))),
             ari=float(adjusted_rand_score(labels, _hdbscan(v))),
         )
@@ -544,7 +630,10 @@ def window_report(
         tracks=n,
         skipped=len(rows) - n,
         full_hours_per_1000=float(np.mean([t.duration_s for t in usable])) * 1000 / 3600,
+        copies=int(copies.any(axis=1).sum()),
+        one_video=sum(c for c in videos.values() if c > 1),
         ceiling=ceiling,
+        ceiling_to_full=ceiling_to_full,
         ceiling_cosine=ceiling_cosine,
         split_half_distance=float(np.median(np.linalg.norm(first - second, axis=1))),
         hop_shift=float(
@@ -575,9 +664,9 @@ def pareto_front(results: Iterable[VariantResult]) -> list[str]:
         r.name
         for r in sorted(pool, key=lambda r: r.hours_per_1000)
         if not any(
-            (o.hours_per_1000, o.displaced_share) != (r.hours_per_1000, r.displaced_share)
+            (o.hours_per_1000, o.displacement.share) != (r.hours_per_1000, r.displacement.share)
             and o.hours_per_1000 <= r.hours_per_1000
-            and o.displaced_share <= r.displaced_share
+            and o.displacement.share <= r.displacement.share
             for o in pool
         )
     ]
@@ -595,52 +684,76 @@ def _verdict(ok: bool) -> str:
     return "pass" if ok else "FAIL"
 
 
+READINGS = {
+    "default reading": Reading(),
+    "criterion 1: stored tracks, 5 %": Reading(displaced_max=DISPLACED_MAX),
+    "criterion 1: stored tracks, 2.5 %": Reading(displaced_max=DISPLACED_MAX_STEEP),
+    "criterion 1: copies apart": Reading(copies_apart=True),
+    "criterion 2: ceiling against F": Reading(ceiling_to_full=True),
+    "criterion 2: among F vectors": Reading(neighbours_in_f=True),
+    "criterion 3: average linkage": Reading(average_linkage=True),
+    "adaptive stop at 5 %": Reading(adaptive="AD05"),
+    "adaptive stop at 20 %": Reading(adaptive="AD20"),
+    "cost without seek": Reading(seek=False),
+}
+
+
+def _displacement_text(d: Displacement) -> str:
+    return (
+        f"at 2,000: {_pct(d.at_rule_size)}, limit {_pct(d.limit)} "
+        f"(rise {100 * d.rise:+.2f} pp over the last doubling)"
+    )
+
+
+def _variant_lines(r: VariantResult) -> list[str]:
+    base = Reading()
+    first, *others = COMMUNITY_SIZES
+    low, high = r.change_ratio_range
+    least, most = r.displacement.interval
+    curve = ", ".join(
+        f"N={size} {_pct(share)}" for size, share in sorted(r.displacement.curve.items())
+    )
+    return [
+        f"  {r.name}: {r.hours_per_1000:.1f} h ({r.hours_without_seek:.1f} h without seek)",
+        f"    1 displaced {_displacement_text(r.displacement)} -- "
+        f"{_verdict(passes_displacement(r, base))}",
+        f"      {curve} (95 %: {_pct(least)} to {_pct(most)})",
+        f"      random subset {_pct(r.random_displaced)}; cosine {_pct(r.cosine_displaced)}; "
+        f"track gain {_pct(r.track_gain_displaced)}",
+        f"      copies apart: {_pct(r.displacement_apart.share)}, "
+        f"{_displacement_text(r.displacement_apart)}",
+        f"    2 kNN overlap {r.overlap:.3f} = {r.of_ceiling:.3f} of the ceiling -- "
+        f"{_verdict(passes_neighbours(r, base))}",
+        f"      ceiling against F {r.of_ceiling_to_full:.3f}; among F vectors "
+        f"{r.of_ceiling_in_f:.3f}; random subset {r.random_of_ceiling:.3f}; cosine "
+        f"{r.cosine_of_ceiling:.3f}; track gain {r.track_gain_of_ceiling:.3f}",
+        f"    3 community change at K = N/{first}: {_pct(r.change[first])} = "
+        f"{r.change_ratio[first]:.2f} x random ({low:.2f}-{high:.2f} over 90 % of the draws) -- "
+        f"{_verdict(passes_communities(r, base))}",
+        "      "
+        + ", ".join(f"N/{k} {_pct(r.change[k])} = {r.change_ratio[k]:.2f} x" for k in others)
+        + f"; average linkage {r.change_ratio_average:.2f} x",
+        f"    4 retention, only if H3 holds: {r.retention.kept} of {r.retention.flagged} "
+        f"heterogeneous tracks -- {_verdict(r.retention.passes)} (needs {RETENTION_MIN_SHARE:.0%})",
+    ]
+
+
 def format_window_report(report: WindowReport) -> str:
     by_name = {r.name: r for r in report.results}
     n = report.tracks
     out = [
         "section probe -- window decision, offline part (aggregates only)",
         f"  tracks: {n} -- {sample_label(n)}; left out as too short: {report.skipped}",
+        f"  tracks with a copy of their recording in the sample: {report.copies} "
+        f"({report.one_video} share a video)",
         f"  block split-half ceiling, kNN overlap@{KNN_K}: {report.ceiling:.3f} "
-        f"(cosine {report.ceiling_cosine:.3f})",
+        f"(cosine {report.ceiling_cosine:.3f}); a half against F: {report.ceiling_to_full:.3f}",
         f"  full track: {report.full_hours_per_1000:.1f} replay hours per 1,000 tracks",
         "",
-        "criteria 1-3 (AD.. = adaptive; hours per 1,000 tracks)",
+        "criteria (AD.. = adaptive; hours per 1,000 tracks)",
     ]
-    sizes = sorted(report.results[0].curve)
     for r in report.results:
-        d = r.displaced_share
-        rise, limit = rise_per_doubling(r.curve), displaced_limit(r.curve)
-        if limit is not None:
-            one = f"{_verdict(d <= limit)} at {_pct(limit)}"
-        elif d <= DISPLACED_MAX_STEEP:
-            one = "pass"
-        elif d <= DISPLACED_MAX:
-            one = "pass at 5 %, FAIL at 2.5 %"
-        else:
-            one = "FAIL"
-        k = COMMUNITY_SIZES[0]
-        out += [
-            f"  {r.name}: {r.hours_per_1000:.1f} h ({r.hours_without_seek:.1f} h without seek)",
-            f"    1 displaced: {_pct(d)} -- {one}; "
-            + ", ".join(f"N={s}: {_pct(r.curve[s])}" for s in sizes)
-            + ("" if rise is None else f"; {100 * rise:+.1f} pp per doubling of N")
-            + f"; random subset {_pct(r.random_displaced)}; cosine {_pct(r.cosine_displaced)}",
-            f"    2 kNN overlap: {r.overlap:.3f} = {r.of_ceiling:.2f} of the ceiling -- "
-            f"{_verdict(r.of_ceiling >= KNN_MIN_OF_CEILING)}; among F vectors "
-            f"{r.of_ceiling_in_f:.2f}; random subset {r.random_of_ceiling:.2f}; "
-            f"cosine {r.cosine_of_ceiling:.2f}",
-            f"    3 community change, K = N/{k}: {_pct(r.change[k])} = {r.change_ratio[k]:.2f} x "
-            f"random -- {_verdict(r.change_ratio[k] <= COMMUNITY_MAX_RATIO)}; "
-            + ", ".join(
-                f"N/{s}: {_pct(r.change[s])} = {r.change_ratio[s]:.2f} x"
-                for s in COMMUNITY_SIZES[1:]
-            )
-            + f"; average linkage {r.change_ratio_average:.2f} x",
-            f"    4 retention, only if H3 holds: {r.retention.kept} of {r.retention.flagged} "
-            f"heterogeneous tracks -- {_verdict(r.retention.passes)} "
-            f"(needs {RETENTION_MIN_SHARE:.0%})",
-        ]
+        out += _variant_lines(r)
 
     bar = h3_min_tracks(n)
     c3 = by_name["C3x30"].heterogeneous_displaced
@@ -655,10 +768,14 @@ def format_window_report(report: WindowReport) -> str:
     ]
     for name in START_ANCHORED:
         a = by_name[name].heterogeneous_displaced
+        apart = by_name[name].heterogeneous_displaced_apart
         ratio = (a + 1) / (c3 + 1)
         ok = h3_displacement(a, c3)
         default = " (default reading)" if name == "A120" else ""
-        out.append(f"    {name}: {a} displaced, ratio {ratio:.2f} -- {_verdict(ok)}{default}")
+        out.append(
+            f"    {name}: {a} displaced ({apart} with copies apart), ratio {ratio:.2f} -- "
+            f"{_verdict(ok)}{default}"
+        )
 
     possible = report.flagged >= bar and h3_displacement(
         by_name["A120"].heterogeneous_displaced, c3
@@ -671,21 +788,11 @@ def format_window_report(report: WindowReport) -> str:
     )
 
     out += ["", "which window the rule picks"]
-    base = Reading()
-    readings = [
-        ("default reading", base),
-        ("criterion 1 at 2.5 %", replace(base, displaced_max=DISPLACED_MAX_STEEP)),
-        ("criterion 2 among F vectors", replace(base, neighbours_in_f=True)),
-        ("criterion 3 by average linkage", replace(base, average_linkage=True)),
-        ("adaptive stop at 5 %", replace(base, adaptive="AD05")),
-        ("adaptive stop at 20 %", replace(base, adaptive="AD20")),
-        ("cost without seek", replace(base, seek=False)),
-    ]
-    out.append(f"  {'':32}{'H3 not shown':>16}{'H3 holds':>16}")
-    for label, reading in readings:
+    out.append(f"  {'':34}{'H3 not shown':>14}{'H3 holds':>14}")
+    for label, reading in READINGS.items():
         without = winner(report.results, reading)
         holds = winner(report.results, replace(reading, h3=True))
-        out.append(f"  {label:32}{without:>16}{holds:>16}")
+        out.append(f"  {label:34}{without:>14}{holds:>14}")
     out += [
         "  'H3 not shown' = criteria 1-3 alone: H3 fails, or the controls leave it open.",
         "  The choice still has to transfer to the live route.",

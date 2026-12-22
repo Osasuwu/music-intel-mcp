@@ -193,6 +193,7 @@ def test_the_window_report_prints_aggregates_only_and_writes_nothing(tmp_path, c
     fast = functools.partial(section_probe_report.window_report, draws=1)
     monkeypatch.setattr(section_probe_report, "window_report", fast)
     _stored_root(tmp_path, 300)
+    offline_track_path(UserStore(tmp_path), "secret:damaged").write_bytes(b"PK")
     before = _snapshot(tmp_path)
 
     rc = main(["section-probe-report", "--windows", "--data-dir", str(tmp_path)])
@@ -200,6 +201,7 @@ def test_the_window_report_prints_aggregates_only_and_writes_nothing(tmp_path, c
     out = capsys.readouterr()
     assert rc == 0
     assert "valid offline tracks: 300" in out.out
+    assert "stored tracks read: 300; unreadable files: 1" in out.out
     assert "which window the rule picks" in out.out
     assert "measuring AD20" in out.err
     assert "secret" not in out.out + out.err
