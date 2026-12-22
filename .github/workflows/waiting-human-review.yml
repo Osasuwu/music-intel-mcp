@@ -1,16 +1,24 @@
 name: Waiting for human review
 
-# The merge hold, ported from Osasuwu/jarvis#1892 (#235). Red while a review
-# request is pending, or — since a solo developer cannot request a review from
-# themselves — while the `waiting-human-review` label is on the PR. Required on
-# `main`, so it blocks auto-merge too. Replaces `owner-queue-guard`.
+# The merge hold (#235), ported from Osasuwu/jarvis-private#516: writes the `waiting-human-review`
+# commit status, required on `main`. It is red while
+#   - the owner's review was requested and he has not approved the PR's current head commit;
+#   - a review requested from anyone else is pending;
+#   - the `waiting-human-review` label is on, a hold put on by hand.
+#
+# The verdict is a status, not this job's result: a job started by a push and one started by a review
+# are two check runs, and GitHub counts both, so the red one would block the PR after the approval. A
+# commit has one status per name, the last one written. So the job must not be named like the status.
+# `pull_request_target` runs the copy of this file on `main`; no code of the PR is checked out.
 
 on:
-  pull_request:
+  pull_request_target:
     types:
       - opened
+      - reopened
       - synchronize
       - ready_for_review
+      - edited # a new base branch
       - review_requested
       - review_request_removed
       - labeled
@@ -18,38 +26,71 @@ on:
   pull_request_review:
     types:
       - submitted
+      - dismissed
 
 jobs:
-  waiting-human-review:
+  hold:
+    if: github.event.action != 'edited' || github.event.changes.base
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
+      issues: read
       pull-requests: read
+      statuses: write
     steps:
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            const NAME = 'waiting-human-review';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
-            const prNumber = context.payload.pull_request.number;
-            const LABEL_NAME = 'waiting-human-review';
+            const number = context.payload.pull_request.number;
 
-            // Re-fetch rather than trust the event payload: a review_submitted
-            // event's payload.pull_request is a snapshot that may not yet
-            // reflect GitHub clearing the submitting reviewer from
-            // requested_reviewers.
-            const { data: pr } = await github.rest.pulls.get({
-              ...repo,
-              pull_number: prNumber,
-            });
+            // The event's PR is a snapshot; the API's is current.
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number });
+            if (pr.base.ref !== pr.base.repo.default_branch) {
+              console.log('Not a PR into the default branch: no verdict.');
+              return;
+            }
+            const say = (state, description) => {
+              console.log(`${state}: ${description}`);
+              return github.rest.repos.createCommitStatus({
+                ...repo,
+                sha: pr.head.sha,
+                context: NAME,
+                state,
+                description: description.slice(0, 140),
+                target_url: `${context.serverUrl}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`,
+              });
+            };
+            const isOwner = (user) => (user?.login || '').toLowerCase() === repo.owner.toLowerCase();
 
-            const reviewersPending =
-              (pr.requested_reviewers && pr.requested_reviewers.length > 0) ||
-              (pr.requested_teams && pr.requested_teams.length > 0);
-            const labelPresent = (pr.labels || []).some((l) => l.name === LABEL_NAME);
+            // The owner's last verdict is an approval of this head, against this base. Comments change nothing.
+            const approved = (reviews, events) => {
+              const last = reviews
+                .filter((r) => isOwner(r.user) && ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state))
+                .at(-1);
+              const moved = events.filter((e) => e.event === 'base_ref_changed').map((e) => e.created_at).sort().at(-1);
+              return last?.state === 'APPROVED' && last.commit_id === pr.head.sha && last.submitted_at > (moved || '');
+            };
+            // Any review clears a pending request, a comment too, so the request is read from the history.
+            const asked = (events) =>
+              events
+                .filter((e) => ['review_requested', 'review_request_removed'].includes(e.event) && isOwner(e.requested_reviewer))
+                .at(-1)?.event === 'review_requested';
 
-            if (reviewersPending) {
-              core.setFailed('A review has been requested and is still pending — a human look is owed.');
-            } else if (labelPresent) {
-              core.setFailed(`The \`${LABEL_NAME}\` label is present — a human look is owed.`);
-            } else {
-              console.log('No pending review request and no waiting-human-review label — check passes.');
+            try {
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { ...repo, pull_number: number, per_page: 100 });
+              const events = await github.paginate(github.rest.issues.listEvents, { ...repo, issue_number: number, per_page: 100 });
+              if (pr.labels.some((l) => l.name === NAME)) {
+                await say('failure', `the ${NAME} label is on`);
+              } else if ((asked(events) || pr.requested_reviewers.some(isOwner)) && !approved(reviews, events)) {
+                await say('failure', `needs ${repo.owner}'s approval of ${pr.head.sha.slice(0, 7)}`);
+              } else if (pr.requested_teams.length || pr.requested_reviewers.some((u) => !isOwner(u))) {
+                await say('failure', 'a requested review is pending');
+              } else {
+                await say('success', 'no review is owed');
+              }
+            } catch (error) {
+              await say('error', `could not decide: ${error.message}`);
+              throw error;
             }
