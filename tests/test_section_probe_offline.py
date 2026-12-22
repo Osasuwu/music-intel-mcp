@@ -27,6 +27,7 @@ from music_intel_mcp.section_probe_offline import (
     offline_journal_path,
     offline_report,
     offline_track_path,
+    read_offline_journal,
     run_offline_probe,
     sample_population,
     variant_spans,
@@ -475,6 +476,70 @@ def test_rerun_retries_tracks_whose_lookup_or_search_failed(tmp_path):
     assert "Band B Song B" in search.queries
     # the track without a Spotify id is a final rejection, not retried
     assert all("Band D" not in q for q in search.queries)
+
+
+class _ScriptedDecoder(FakeDecoder):
+    """Fails one video with a given reason until ``fixed``, then decodes it."""
+
+    def __init__(self, frames, failing: str, reason: str) -> None:
+        super().__init__(frames, unavailable={"ytE"})
+        self.failing, self.reason, self.fixed = failing, reason, False
+
+    def decode(self, youtube_id: str) -> AudioFrame:
+        if youtube_id == self.failing and not self.fixed:
+            self.decoded.append(youtube_id)
+            raise VideoUnavailableError(self.reason)
+        return super().decode(youtube_id)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "ytA: ffmpeg decode failed: exit status 3436169992: Server returned 403 Forbidden",
+        # the line the first full run wrote, before the reason was shortened
+        "ytA: ffmpeg decode failed: Command '['ffmpeg', '-i', 'https://rr1.googlevideo.com/"
+        "videoplayback?ip=1.2.3.4']' returned non-zero exit status 3436169992.",
+        "ytA: ERROR: [youtube] ytA: Sign in to confirm you\u2019re not a bot.",
+    ],
+)
+def test_rerun_retries_a_stream_failure_but_not_a_gone_video(tmp_path, reason):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    scripted = _ScriptedDecoder(decoder.frames, failing="ytA", reason=reason)
+    _run(store, search, scripted, durations)
+    assert {e["track_id"]: e["outcome"] for e in _journal(store)}["spotify:aaa"] == "unavailable"
+
+    search.queries.clear()
+    scripted.decoded.clear()
+    scripted.fixed = True
+    _run(store, search, scripted, durations)
+
+    # only the stream failure is probed again; ytE ("gone") stays rejected
+    assert search.queries == ["Band A Song A"]
+    assert scripted.decoded == ["ytA"]
+    last = read_offline_journal(store)
+    assert last["spotify:aaa"]["outcome"] == "ok"
+    assert last["spotify:eee"]["outcome"] == "unavailable"
+
+
+def test_report_redacts_stream_urls_in_rejection_reasons(tmp_path):
+    store = UserStore(root=tmp_path)
+    path = offline_journal_path(store)
+    path.parent.mkdir(parents=True)
+    reason = (
+        "ytA: ffmpeg decode failed: Command '['ffmpeg', '-i', "
+        "'https://rr1.googlevideo.com/videoplayback?ip=1.2.3.4&sig=AB', '-']' "
+        "returned non-zero exit status 1."
+    )
+    entry = {"track_id": "spotify:aaa", "outcome": "unavailable", "reason": reason}
+    path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+    text = format_offline_report(offline_report(store))
+
+    assert (
+        "spotify:aaa -- unavailable -- ytA: ffmpeg decode failed: Command '['ffmpeg', '-i', "
+        "'<url> '-']' returned non-zero exit status 1." in text
+    )
+    assert "1.2.3.4" not in text
 
 
 def test_a_truncated_last_journal_line_does_not_block_resume_or_report(tmp_path):

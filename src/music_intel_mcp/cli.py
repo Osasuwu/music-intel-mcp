@@ -1508,6 +1508,16 @@ def _cmd_section_probe_offline(args: argparse.Namespace) -> int:
             "searches only the owner's own history"
         )
         return 2
+    from . import stream_decode
+
+    missing = stream_decode.missing_stream_decode_tools()
+    if missing:
+        print(
+            f"section-probe-offline: missing {', '.join(missing)} -- install yt-dlp with "
+            '`pip install -e ".[stream-decode]"` and put ffmpeg on PATH '
+            "(Windows: `winget install --id Gyan.FFmpeg -e`, then open a new terminal)"
+        )
+        return 2
     store = _open_store(args)
 
     app_id = os.environ.get(_SPOTIFY_CLIENT_ID_ENV) or ""
