@@ -134,7 +134,7 @@ Run it on the owner's **permanent** root, never on the synthetic type B root tha
 
 ### Section probe: the window decision
 
-The section probe (#312) runs in two stages. The offline stage and the offline part of the report are built. The live stage, `--controls`, the variant metrics and the decision rule are not built yet.
+The section probe (#312) runs in two stages. The offline stage and the offline part of the report are built, the decision rule over the stored tracks included. The live stage and `--controls` are not built yet.
 
 - **Offline.** It decodes about 2,000 random tracks from the owner's ≥3-play population. The audio is found on YouTube by artist and title and checked against Spotify's duration.
 - **Live.** It captures 100 of those tracks plus about 20 owner-picked controls as **full** tracks on the replay route.
@@ -152,8 +152,10 @@ What the operator does:
    ```
    music-intel section-probe-offline [--data-dir <root>] [--sample-size 2000] [--seed 312]
    music-intel section-probe-report [--data-dir <root>]
+   music-intel section-probe-report --windows [--data-dir <root>]
    ```
 
+   - **The window decision.** `--windows` applies the rule to the stored tracks. It takes some minutes and about 2 GB of memory, writes nothing and prints aggregates only. Until the controls are measured it gives two answers, one with H3 and one without. To try it without real tracks: `scripts/section_report_synthetic.py`.
    - **What it needs.** `SPOTIFY_CLIENT_ID` and a `spotify-login` on that root, for the track durations. It also needs the Discogs-EffNet model (`DISCOGS_EFFNET_MODEL_PATH`), yt-dlp (`pip install -e ".[stream-decode]"`) and ffmpeg on PATH (Windows: `winget install --id Gyan.FFmpeg -e`, then a new terminal). Without yt-dlp or ffmpeg the command stops before the first track and names what is missing.
    - **Where it refuses.** It refuses a participant root before it reads a token or sends a search.
    - **Stopping and resuming.** It can be stopped at any time. Rerun it with the same `--sample-size` and `--seed` to resume: it skips every track already in `section_probe/offline_journal.jsonl`, except the ones whose duration lookup or YouTube search failed (a network drop, a rate limit) or whose stream ffmpeg could not read, or YouTube held for a bot check. It retries those. YouTube refuses streams in bursts: on the first full run 409 of 2,000 tracks failed that way, and the few tried again a day later decoded. After a run with many `unavailable` tracks, rerun it.

@@ -57,6 +57,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -1568,11 +1569,27 @@ def _cmd_section_probe_offline(args: argparse.Namespace) -> int:
 
 def _cmd_section_probe_report(args: argparse.Namespace) -> int:
     """#312 report, offline part: the valid count and its label, the match
-    rate, every rejected track with its reason."""
+    rate, every rejected track with its reason. With ``--windows``, the window
+    decision over the stored tracks instead of the list of rejected ones:
+    aggregates only. Reads the root and writes nothing to it."""
     from .section_probe_offline import format_offline_report, offline_report
 
     store = _open_store(args)
-    print(format_offline_report(offline_report(store)))
+    if not args.windows:
+        print(format_offline_report(offline_report(store)))
+        return 0
+    from .section_probe_report import format_window_report, load_offline_rows, window_report
+
+    print(format_offline_report(offline_report(store), aggregates_only=True))
+    try:
+        report = window_report(
+            load_offline_rows(store),
+            progress=lambda name: print(f"measuring {name}", file=sys.stderr, flush=True),
+        )
+    except ValueError as exc:
+        print(f"section-probe-report: {exc}")
+        return 1
+    print(format_window_report(report))
     return 0
 
 
@@ -2369,7 +2386,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_section_probe_report = sub.add_parser(
         "section-probe-report",
         help="#312 report, offline part: valid-track count and its label, YouTube match "
-        "rate, and every rejected track with its reason",
+        "rate, and every rejected track with its reason; with --windows the window decision",
+    )
+    p_section_probe_report.add_argument(
+        "--windows",
+        action="store_true",
+        help="apply the decision rule to the stored tracks (some minutes, read-only); "
+        "prints aggregates only, no track ids",
     )
     p_section_probe_report.add_argument(
         "--data-dir",
