@@ -1,8 +1,8 @@
 """The `waiting-human-review` merge hold in .github/workflows/waiting-human-review.yml (#235).
 
 The step's github-script body is lifted out of the workflow verbatim and run under node against
-stand-ins for `github`, `context` and `core`, so these tests exercise the check that actually
-runs in CI rather than a copy of its rule.
+stand-ins for `github` and `context`, so these tests exercise the check that actually runs in CI
+rather than a copy of its rule.
 """
 
 import json
@@ -18,55 +18,64 @@ _root = next(p for p in Path(__file__).resolve().parents if (p / ".github" / "wo
 _workflow = yaml.safe_load(
     (_root / ".github" / "workflows" / "waiting-human-review.yml").read_text(encoding="utf-8")
 )
-CHECK_NAME = "waiting-human-review"
-LABEL = "waiting-human-review"
-PR_NUMBER = 7
+CHECK_NAME = LABEL = "waiting-human-review"
+OWNER, PR_NUMBER = "Osasuwu", 7
 
-# `pulls.get` answers from `fresh`, the event payload carries `payload_labels`: the two differ
-# on purpose in one test, to pin that the check reads the re-fetched PR.
+# The event payload carries only the PR's number: a check that read anything else from it would
+# crash here, which pins that it reads the re-fetched PR.
 _HARNESS = """\
 const fixture = JSON.parse(require('fs').readFileSync(0, 'utf8'));
-const calls = [];
 const context = {
-  repo: { owner: 'o', repo: 'r' },
-  payload: { pull_request: { number: %(pr)d, labels: fixture.payload_labels } },
+  repo: { owner: '%(owner)s', repo: 'r' },
+  payload: { pull_request: { number: %(pr)d } },
+  serverUrl: 'https://github.com', runId: 1,
 };
-const get = async (args) => { calls.push(args); return { data: fixture.fresh }; };
-const github = { rest: { pulls: { get } } };
-let failed = null;
-const core = { setFailed: (msg) => { failed = msg; } };
-const logs = [];
-console.log = (msg) => logs.push(msg);
+const statuses = [];
+const listReviews = 'reviews', listEvents = 'events';
+const github = {
+  rest: {
+    pulls: { get: async () => ({ data: fixture.pr }), listReviews },
+    issues: { listEvents },
+    repos: { createCommitStatus: async (args) => { statuses.push(args); } },
+  },
+  paginate: async (list) => {
+    if (fixture[list] === null) throw new Error('502');
+    return fixture[list];
+  },
+};
+console.log = () => {};
 (async () => {
 %(script)s
-})().then(
-  () => process.stdout.write(JSON.stringify({ failed, calls, logs })),
-  (err) => { console.error(err); process.exit(97); },
+})().then(() => null, (err) => err.message).then(
+  (threw) => process.stdout.write(JSON.stringify({ statuses, threw })),
 );
 """
 
 
 def _script() -> str:
-    steps = _workflow["jobs"][CHECK_NAME]["steps"]
+    steps = _workflow["jobs"]["hold"]["steps"]
     return next(s["with"]["script"] for s in steps if "github-script" in s.get("uses", ""))
 
 
-def _run(tmp_path, *, labels=(), reviewers=(), teams=(), payload_labels=None) -> dict:
+def _run(tmp_path, *, reviews=(), events=(), requested=(), teams=(), labels=(), base="main"):
     node = shutil.which("node")
     if node is None:
         if os.environ.get("CI"):
             pytest.fail("node is required to run the waiting-human-review script in CI")
         pytest.skip("node not available locally")
     harness = tmp_path / "harness.js"
-    harness.write_text(_HARNESS % {"pr": PR_NUMBER, "script": _script()}, encoding="utf-8")
-    fresh = {
-        "labels": [{"name": n} for n in labels],
-        "requested_reviewers": [{"login": r} for r in reviewers],
-        "requested_teams": [{"slug": t} for t in teams],
-    }
+    values = {"owner": OWNER, "pr": PR_NUMBER, "script": _script()}
+    harness.write_text(_HARNESS % values, encoding="utf-8")
     fixture = {
-        "fresh": fresh,
-        "payload_labels": fresh["labels"] if payload_labels is None else payload_labels,
+        "pr": {
+            "head": {"sha": "head"},
+            "base": {"ref": base, "repo": {"default_branch": "main"}},
+            "labels": [{"name": n} for n in labels],
+            "requested_reviewers": [{"login": n} for n in requested],
+            "requested_teams": [{"slug": n} for n in teams],
+        },
+        "reviews": reviews if reviews is None else list(reviews),
+        "events": list(events),
     }
     result = subprocess.run(
         [node, str(harness)],
@@ -80,44 +89,101 @@ def _run(tmp_path, *, labels=(), reviewers=(), teams=(), payload_labels=None) ->
     return json.loads(result.stdout)
 
 
-def test_label_alone_holds_the_pr(tmp_path):
-    out = _run(tmp_path, labels=["priority:low", LABEL])
-    assert out["failed"] == f"The `{LABEL}` label is present — a human look is owed."
+def _state(tmp_path, **pr) -> str:
+    out = _run(tmp_path, **pr)
+    assert out["threw"] is None
+    [status] = out["statuses"]
+    assert (status["context"], status["sha"]) == (CHECK_NAME, "head")
+    return status["state"]
 
 
-def test_no_label_and_no_request_passes(tmp_path):
-    out = _run(tmp_path, labels=["priority:low", "status:owner-queue"])
-    assert out["failed"] is None
-    assert out["logs"] == [
-        "No pending review request and no waiting-human-review label — check passes."
-    ]
+def _review(state, commit="head", login=OWNER):
+    return {
+        "state": state,
+        "commit_id": commit,
+        "user": {"login": login},
+        "submitted_at": "2026-12-22T10:00:00Z",
+    }
 
 
-@pytest.mark.parametrize("who", [{"reviewers": ["alice"]}, {"teams": ["core"]}])
-def test_pending_review_request_holds_the_pr(tmp_path, who):
-    out = _run(tmp_path, **who)
-    assert out["failed"] == (
-        "A review has been requested and is still pending — a human look is owed."
-    )
+def _event(name, login=OWNER):
+    return {"event": name, "requested_reviewer": {"login": login}}
 
 
-def test_label_removed_after_the_event_snapshot_passes(tmp_path):
-    # The payload still lists the label; the PR fetched from the API no longer does.
-    out = _run(tmp_path, labels=[], payload_labels=[{"name": LABEL}])
-    assert out["failed"] is None
-    assert out["calls"] == [{"owner": "o", "repo": "r", "pull_number": PR_NUMBER}]
+ASKED = _event("review_requested")
 
 
-def test_check_reruns_when_the_label_or_a_review_changes():
+def test_a_pr_nobody_was_asked_to_review_passes(tmp_path):
+    assert _state(tmp_path, labels=["priority:low"]) == "success"
+
+
+def test_the_owners_approval_of_the_head_releases_a_pr_he_was_asked_to_review(tmp_path):
+    assert _state(tmp_path, events=[ASKED], reviews=[_review("APPROVED")]) == "success"
+    later_comment = [_review("APPROVED"), _review("COMMENTED")]
+    assert _state(tmp_path, events=[ASKED], reviews=later_comment) == "success"
+
+
+@pytest.mark.parametrize(
+    "reviews",
+    [
+        [],
+        [_review("COMMENTED")],
+        [_review("APPROVED", commit="older")],
+        [_review("APPROVED"), _review("CHANGES_REQUESTED")],
+        [_review("DISMISSED")],
+        [_review("APPROVED", login="osasuwu-bot")],
+    ],
+)
+def test_nothing_else_releases_it(tmp_path, reviews):
+    # GitHub clears the pending request on any review: the PR no longer lists the owner here.
+    assert _state(tmp_path, events=[ASKED], reviews=reviews) == "failure"
+
+
+def test_a_pending_request_holds_before_the_history_shows_it(tmp_path):
+    assert _state(tmp_path, requested=["osasuwu"]) == "failure"
+
+
+def test_a_request_taken_back_holds_nothing(tmp_path):
+    taken_back = [ASKED, _event("review_request_removed")]
+    assert _state(tmp_path, events=taken_back) == "success"
+
+
+@pytest.mark.parametrize(
+    ("moved", "state"), [("2026-12-22T11:00:00Z", "failure"), ("2026-12-22T09:00:00Z", "success")]
+)
+def test_an_approval_given_against_another_base_does_not_count(tmp_path, moved, state):
+    events = [ASKED, {"event": "base_ref_changed", "created_at": moved}]
+    assert _state(tmp_path, events=events, reviews=[_review("APPROVED")]) == state
+
+
+def test_the_label_holds_even_an_approved_pr(tmp_path):
+    approved = {"events": [ASKED], "reviews": [_review("APPROVED")]}
+    assert _state(tmp_path, labels=[LABEL], **approved) == "failure"
+
+
+@pytest.mark.parametrize("who", [{"requested": ["alice"]}, {"teams": ["core"]}])
+def test_a_pending_request_to_someone_else_holds_the_pr(tmp_path, who):
+    assert _state(tmp_path, **who) == "failure"
+
+
+def test_a_failed_read_overwrites_an_earlier_verdict_and_fails_the_job(tmp_path):
+    out = _run(tmp_path, reviews=None)
+    assert [s["state"] for s in out["statuses"]] == ["error"]
+    assert out["threw"] == "502"
+
+
+def test_a_pr_into_another_branch_gets_no_verdict(tmp_path):
+    assert _run(tmp_path, base="claude/parent") == {"statuses": [], "threw": None}
+
+
+def test_everything_the_verdict_reads_starts_the_workflow_again():
     triggers = _workflow["on"] if "on" in _workflow else _workflow[True]  # YAML 1.1: `on` -> True
-    pr_types = set(triggers["pull_request"]["types"])
+    pr_types = set(triggers["pull_request_target"]["types"])
     assert {"labeled", "unlabeled", "review_requested", "review_request_removed"} <= pr_types
-    assert {"opened", "synchronize", "ready_for_review"} <= pr_types
-    assert "submitted" in triggers["pull_request_review"]["types"]
+    assert {"opened", "synchronize", "edited"} <= pr_types
+    assert {"submitted", "dismissed"} <= set(triggers["pull_request_review"]["types"])
 
 
-def test_job_id_is_the_required_check_name():
-    # Branch protection requires the context by this exact name; a `name:` override renames it
-    # and the required check never reports.
-    job = _workflow["jobs"][CHECK_NAME]
-    assert "name" not in job
+def test_no_job_is_named_like_the_status():
+    # A check run of the same name would be a second verdict, and GitHub counts both.
+    assert all(CHECK_NAME not in (id, job.get("name")) for id, job in _workflow["jobs"].items())

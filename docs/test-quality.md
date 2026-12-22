@@ -98,7 +98,7 @@ Every test you add or change gets one, whatever the size of the PR.
    never edits `.github/workflows/**` or a protected file, not even to probe), the test is
    skipped on this platform. That probe falls to whoever
    merges: an unattended run with a `not probed` line opens its PR with
-   `--label waiting-human-review`, so the PR cannot merge before a human has run the probe.
+   `--reviewer Osasuwu`, so the PR cannot merge before a human has run the probe.
 5. A fixture edit is probed once, through the code path the fixture exists to reach. So is
    the same mechanical edit repeated across tests (a rename, a moved import path): once,
    through the code it points at.
