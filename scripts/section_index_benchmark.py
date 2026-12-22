@@ -40,16 +40,35 @@ for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
 import numpy as np  # noqa: E402
 from scipy.stats import norm  # noqa: E402
 
-from music_intel_mcp.section_probe import (  # noqa: E402
-    _block_means,
-    _max_segment_distance,
-    benjamini_hochberg,
-)
 from music_intel_mcp.section_probe_offline import variant_spans  # noqa: E402
 
 PATCH_S = 2.048
+BLOCK_PATCHES = 5  # ~10 s
+SEGMENT_BLOCKS = 2  # ~20 s
 RADIUS = 1.0
 Q = 0.05
+
+# --------------------------------------------------------------------------
+# The index on main at ab0d14f, copied so that the baseline stays what was
+# measured when ``section_probe.py`` moves on
+# --------------------------------------------------------------------------
+
+
+def _block_means(patches: np.ndarray) -> np.ndarray | None:
+    n_blocks = patches.shape[0] // (BLOCK_PATCHES * SEGMENT_BLOCKS) * SEGMENT_BLOCKS
+    if n_blocks < 2 * SEGMENT_BLOCKS:
+        return None
+    used = patches[: n_blocks * BLOCK_PATCHES]
+    return used.reshape(n_blocks, BLOCK_PATCHES, -1).mean(axis=1)
+
+
+def _max_segment_distance(blocks: np.ndarray) -> np.ndarray:
+    *lead, n_blocks, dims = blocks.shape
+    segments = blocks.reshape(*lead, n_blocks // SEGMENT_BLOCKS, SEGMENT_BLOCKS, dims)
+    segments = segments.mean(axis=-2)
+    diff = segments[..., :, None, :] - segments[..., None, :, :]
+    return np.sqrt((diff**2).sum(axis=-1)).max(axis=(-2, -1))
+
 
 # --------------------------------------------------------------------------
 # Synthetic tracks
@@ -387,8 +406,14 @@ def make_population(m: int, prevalence: float, rng: np.random.Generator) -> tupl
 
 
 def _bh(p: list[float]) -> np.ndarray:
-    keep = benjamini_hochberg({str(i): x for i, x in enumerate(p)}, q=Q)
-    return np.array([str(i) in keep for i in range(len(p))])
+    """Benjamini-Hochberg step-up at Q."""
+    values = np.asarray(p)
+    order = np.argsort(values, kind="stable")
+    passed = np.flatnonzero(values[order] <= Q * np.arange(1, len(p) + 1) / len(p))
+    keep = np.zeros(len(p), dtype=bool)
+    if passed.size:
+        keep[order[: passed[-1] + 1]] = True
+    return keep
 
 
 def _population_run(args: tuple[float, int, int]) -> dict:
