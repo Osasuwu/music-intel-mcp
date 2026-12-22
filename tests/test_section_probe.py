@@ -20,6 +20,7 @@ from music_intel_mcp.section_probe import (
     h3_min_tracks,
     heterogeneity_index,
     median_knn_radius,
+    median_track_distance,
     section_gap_test,
     window_retention,
 )
@@ -46,10 +47,10 @@ def _track(labels: str, *, gap: float, rho: float, seed: int, patches: int = 15)
 def test_the_gap_and_p_value_of_two_sections_follow_the_noise_correction():
     # Sections (9 11 9 11) and (19 21 19 21), means 10 apart, residuals +-1.
     # Block variance 8 / 6 degrees of freedom; each mean of 4 blocks has 1/4 of
-    # it, so the squared gap is 100 - 4/3 * 1/2 = 99.33. Error for radius 9:
+    # it, so the squared gap is 100 - 4/3 * 1/2 = 99.33. Error for yardstick 9:
     # sqrt(4 * 81 * 4/3 * 1/2 + 2 * (4/3)^2 * 1/4) = 14.73. Upper tail of
     # (99.33 - 81) / 14.73 is 0.1066, doubled for the two tests.
-    test = section_gap_test(_blocks(9, 11, 9, 11, 19, 21, 19, 21), knn_radius=9.0, correlation=0.0)
+    test = section_gap_test(_blocks(9, 11, 9, 11, 19, 21, 19, 21), yardstick=9.0, correlation=0.0)
 
     assert test.edges == (0, 4, 8)
     assert test.gap == pytest.approx(9.96661, abs=1e-5)
@@ -60,7 +61,7 @@ def test_correlated_blocks_make_the_section_means_less_certain():
     # The same track at correlation 0.5. The mean of 4 blocks now has
     # (4 + 2 (3/2 + 2/4 + 1/8)) / 16 = 0.515625 of the block variance, and the
     # residuals 2 (4 - 4 * 0.515625) = 3.875 degrees of freedom.
-    test = section_gap_test(_blocks(9, 11, 9, 11, 19, 21, 19, 21), knn_radius=9.0, correlation=0.5)
+    test = section_gap_test(_blocks(9, 11, 9, 11, 19, 21, 19, 21), yardstick=9.0, correlation=0.5)
 
     assert test.edges == (0, 4, 8)
     assert test.gap == pytest.approx(9.89298, abs=1e-5)
@@ -69,10 +70,10 @@ def test_correlated_blocks_make_the_section_means_less_certain():
 
 def test_sections_that_come_back_are_pooled():
     # A B A B, 2 blocks each. Between single sections the error is so wide that
-    # 6 pairs give p > 1. The two As are closer than the radius and so are the
+    # 6 pairs give p > 1. The two As are closer than the yardstick and so are the
     # two Bs, so they pool: means of 4 blocks, block variance 8/4 = 2, squared
     # gap 100 - 2 * 1/2 = 99, error sqrt(4 * 81 * 2 / 2 + 2 * 4 / 4) = 18.06.
-    test = section_gap_test(_blocks(9, 11, 19, 21, 9, 11, 19, 21), knn_radius=9.0, correlation=0.0)
+    test = section_gap_test(_blocks(9, 11, 19, 21, 9, 11, 19, 21), yardstick=9.0, correlation=0.0)
 
     assert test.edges == (0, 2, 4, 6, 8)
     assert test.gap == pytest.approx(np.sqrt(98))
@@ -82,13 +83,13 @@ def test_sections_that_come_back_are_pooled():
 def test_the_error_bar_counts_noise_across_the_difference_only_in_its_second_term():
     # Sections 10 apart along the first axis, all noise along the other two.
     # Block variance 8 / 6, squared gap 100 - 4/3 * 1/2 = 99.33. No variance
-    # along the difference, so the radius term is 0; each noise axis has 4 / 6,
+    # along the difference, so the yardstick term is 0; each noise axis has 4 / 6,
     # squares summing to 32/36, error sqrt(2 * 32/36 * 1/4) = 0.6667. Upper tail
     # of (99.33 - 98.01) / 0.6667 = 1.985 is 0.023572, doubled.
     noise = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     blocks = np.array([(x, *n) for x in (0, 10) for n in noise], dtype=float)
 
-    test = section_gap_test(np.repeat(blocks, 5, axis=0), knn_radius=9.9, correlation=0.0)
+    test = section_gap_test(np.repeat(blocks, 5, axis=0), yardstick=9.9, correlation=0.0)
 
     assert test.edges == (0, 4, 8)
     assert test.p_value == pytest.approx(0.047144, abs=1e-6)
@@ -97,12 +98,12 @@ def test_the_error_bar_counts_noise_across_the_difference_only_in_its_second_ter
 def test_pooled_sections_count_by_their_length():
     # A B A B A in lengths 2 2 4 2 2: the As have means 10, 11 and 13, the Bs 30
     # and 30. Pooled, A is 11.25 over 8 blocks and B 30 over 4. Block variance
-    # 12 / 7, squared gap 18.75^2 - 12/7 * 3/8 = 350.92, error for radius 18
+    # 12 / 7, squared gap 18.75^2 - 12/7 * 3/8 = 350.92, error for yardstick 18
     # sqrt(4 * 324 * 12/7 * 3/8 + 2 * (12/7 * 3/8)^2) = 28.88. Upper tail of
     # (350.92 - 324) / 28.88 is 0.17563, doubled.
     track = _blocks(9, 11, 29, 31, 10, 12, 10, 12, 29, 31, 12, 14)
 
-    test = section_gap_test(track, knn_radius=18.0, correlation=0.0)
+    test = section_gap_test(track, yardstick=18.0, correlation=0.0)
 
     assert test.edges == (0, 2, 4, 8, 10, 12)
     assert test.p_value == pytest.approx(0.351250, abs=1e-6)
@@ -118,18 +119,18 @@ def test_a_section_is_cut_when_it_saves_more_than_two_noise_units():
     def edges(step: float) -> tuple[int, ...]:
         blocks = np.array([(x, *n) for x in (0, step) for n in noise], dtype=float)
         patches = np.repeat(blocks, 5, axis=0)
-        return section_gap_test(patches, knn_radius=1.0, correlation=0.0).edges
+        return section_gap_test(patches, yardstick=1.0, correlation=0.0).edges
 
     assert edges(1.40) == (0, 8)
     assert edges(1.43) == (0, 4, 8)
 
 
 def test_a_slow_build_is_judged_by_its_far_ends():
-    # Sections at 0, 8 and 16 with radius 14: every neighbour is within the
-    # radius, so all three pool into one group and that test has nothing to say.
+    # Sections at 0, 8 and 16 with yardstick 14: every neighbour is within
+    # it, so all three pool into one group and that test has nothing to say.
     # The ends do differ: squared gap 256 - 2, error sqrt(4 * 196 * 2 + 8) =
     # 39.70, upper tail of (254 - 196) / 39.70 is 0.0720, times 3 pairs, times 2.
-    test = section_gap_test(_blocks(-1, 1, 7, 9, 15, 17), knn_radius=14.0, correlation=0.0)
+    test = section_gap_test(_blocks(-1, 1, 7, 9, 15, 17), yardstick=14.0, correlation=0.0)
 
     assert test.edges == (0, 2, 4, 6)
     assert test.gap == pytest.approx(np.sqrt(254))
@@ -140,8 +141,8 @@ def test_patches_that_do_not_fill_a_segment_are_left_out():
     whole = _blocks(9, 11, 9, 11, 19, 21, 19, 21)
     tail = np.full((9, 1), 500.0)  # 9 patches: not a whole 10-patch segment
 
-    assert section_gap_test(np.vstack([whole, tail]), knn_radius=9.0, correlation=0.0) == (
-        section_gap_test(whole, knn_radius=9.0, correlation=0.0)
+    assert section_gap_test(np.vstack([whole, tail]), yardstick=9.0, correlation=0.0) == (
+        section_gap_test(whole, yardstick=9.0, correlation=0.0)
     )
 
 
@@ -150,15 +151,15 @@ def test_patches_that_are_not_finite_are_refused():
     broken[7, 1] = np.nan
 
     with pytest.raises(ValueError, match="finite"):
-        section_gap_test(broken, knn_radius=1.0, correlation=0.0)
+        section_gap_test(broken, yardstick=1.0, correlation=0.0)
     with pytest.raises(ValueError, match="finite"):
         block_correlation([np.zeros((40, 3)), broken])
 
 
 def test_a_track_shorter_than_two_segments_has_no_index():
-    assert section_gap_test(np.zeros((19, 4)), knn_radius=1.0, correlation=0.0) is None
+    assert section_gap_test(np.zeros((19, 4)), yardstick=1.0, correlation=0.0) is None
     # 20 patches are two segments: an index, and one uniform section.
-    uniform = section_gap_test(np.zeros((20, 4)), knn_radius=1.0, correlation=0.0)
+    uniform = section_gap_test(np.zeros((20, 4)), yardstick=1.0, correlation=0.0)
     assert (uniform.p_value, uniform.gap, uniform.edges) == (1.0, 0.0, (0, 4))
 
 
@@ -167,8 +168,8 @@ def test_sections_without_any_noise_are_decided_by_the_gap_alone():
     # certainly not more than 4.
     clean = _blocks(0, 0, 0, 0, 3, 3, 3, 3)
 
-    assert section_gap_test(clean, knn_radius=2.0, correlation=0.0).p_value == 0.0
-    assert section_gap_test(clean, knn_radius=4.0, correlation=0.0).p_value == 1.0
+    assert section_gap_test(clean, yardstick=2.0, correlation=0.0).p_value == 0.0
+    assert section_gap_test(clean, yardstick=4.0, correlation=0.0).p_value == 1.0
 
 
 @pytest.mark.parametrize("true", [0.0, 0.6])
@@ -238,7 +239,7 @@ def test_the_index_flags_changed_parts_and_not_a_uniform_or_drifting_track():
     }
 
     index = heterogeneity_index(
-        tracks, knn_radius=1.0, correlation=block_correlation(tracks.values())
+        tracks, yardstick=1.0, correlation=block_correlation(tracks.values())
     )
 
     flagged = {name: sum(index[f"{name} {s}"].flagged for s in range(5)) for name in shapes}
@@ -258,7 +259,7 @@ def test_the_index_corrects_for_the_number_of_tracks():
     # p = 1 its rank-1 threshold is 0.15. A track without an index is not counted.
     halves = _blocks(9, 11, 9, 11, 19, 21, 19, 21)
     short = np.zeros((19, 1))
-    level = {"knn_radius": 9.0, "correlation": 0.0, "q": 0.3}
+    level = {"yardstick": 9.0, "correlation": 0.0, "q": 0.3}
 
     alone = heterogeneity_index({"halves": halves, "short": short}, **level)
     beside = heterogeneity_index({"halves": halves, "flat": _blocks(*[0] * 8)}, **level)
@@ -286,8 +287,8 @@ def _result(flagged: bool) -> HeterogeneityResult:
     return HeterogeneityResult(p_value=0.0, gap=1.0, edges=(0, 2, 4), flagged=flagged)
 
 
-def test_a_window_keeps_a_flagged_track_when_its_own_gap_exceeds_the_radius():
-    # "both" holds the change but is far from significant (p = 0.2132 at radius
+def test_a_window_keeps_a_flagged_track_when_its_own_gap_exceeds_the_yardstick():
+    # "both" holds the change but is far from significant (p = 0.2132 at yardstick
     # 9): its gap of 9.97 is what counts. "one side" holds one section, "short"
     # is under two segments, "unflagged" is not asked.
     full = {"both": _result(True), "one side": _result(True), "short": _result(True)}
@@ -299,10 +300,10 @@ def test_a_window_keeps_a_flagged_track_when_its_own_gap_exceeds_the_radius():
         "unflagged": _blocks(0, 0, 50, 50),
     }
 
-    kept = window_retention(full, windows, knn_radius=9.0, correlation=0.0)
+    kept = window_retention(full, windows, yardstick=9.0, correlation=0.0)
 
     assert kept == WindowRetention(kept=1, flagged=3)
-    assert window_retention(full, windows, knn_radius=9.97, correlation=0.0).kept == 0
+    assert window_retention(full, windows, yardstick=9.97, correlation=0.0).kept == 0
 
 
 def test_criterion_4_asks_for_eighty_percent():
@@ -318,6 +319,19 @@ def test_benjamini_hochberg_is_a_step_up_procedure():
     # b (0.045) passes rank 2's 0.05, and BH keeps every rank up to the last pass.
     assert benjamini_hochberg({"a": 0.04, "b": 0.045}) == {"a", "b"}
     assert benjamini_hochberg({"a": 0.2, "b": 0.3}) == set()
+
+
+def test_the_yardstick_is_the_median_distance_between_two_tracks():
+    # Tracks at 0, 1, 3 and 10 on a line: distances 1, 2, 3, 7, 9, 10. The median
+    # is (3 + 7) / 2 = 5, the mean 5.33.
+    means = np.array([[0.0], [1.0], [3.0], [10.0]])
+
+    assert median_track_distance(means) == pytest.approx(5.0)
+
+
+def test_the_yardstick_needs_two_tracks():
+    with pytest.raises(ValueError, match="at least 2"):
+        median_track_distance(np.zeros((1, 3)))
 
 
 def test_the_knn_radius_is_the_median_distance_to_the_tenth_nearest_track():

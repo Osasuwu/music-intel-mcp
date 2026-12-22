@@ -7,9 +7,10 @@ to exist yet: where the probe's data live (so ``purge`` can guard them) and the
 criterion 4 of the decision rule run on.
 
 The index asks one question of a track: do two parts of it differ by more than
-the median 10-nearest-neighbour radius between tracks? It is the
-**section-gap test**, on the track's patch embeddings on the non-overlapping
-hop-128 tiling, one row per patch, ~2 s each:
+two random tracks of the library typically do? That distance, the **yardstick**,
+is :func:`median_track_distance`. The index is the **section-gap test**, on the
+track's patch embeddings on the non-overlapping hop-128 tiling, one row per
+patch, ~2 s each:
 
 - patches are averaged into **blocks** of 5 (~10 s); a **section** is at least
   2 blocks (~20 s);
@@ -19,9 +20,9 @@ hop-128 tiling, one row per patch, ~2 s each:
   them, which would otherwise make every distance too large. The noise allows
   for neighbouring blocks being alike, by one **block correlation** estimated
   over the whole sample: a single track of ~22 blocks is too short for its own;
-- the p-value is for "the gap is at most the radius", twice: between single
+- the p-value is for "the gap is at most the yardstick", twice: between single
   sections (this sees a slow build) and between groups of sections closer than
-  the radius (this sees sections that come back, and pools their repeats);
+  the yardstick (this sees sections that come back, and pools their repeats);
 - Benjamini-Hochberg at q = 0.05 runs across tracks, on the full track only. A
   window is judged by the size of its corrected gap (:func:`window_retention`).
 
@@ -29,7 +30,9 @@ It replaced a block-permutation test of the largest split-point difference
 (#323) on 2026-12-22, before any index was run on real tracks. That test
 missed sections that come back, fired on autocorrelated tracks without
 sections, and could not reach significance on a window of 60 s or less whatever
-the data. Measurements: PR #334.
+the data. Measurements: PR #334. The first yardstick was the median
+10-nearest-neighbour radius; the first pass over the stored tracks flagged 26 %
+of them with it (``scripts/section_threshold_benchmark.py``).
 
 Distances are Euclidean on raw vectors, the metric production HDBSCAN uses.
 """
@@ -68,7 +71,7 @@ HETEROGENEITY_KNN_K = 10
 H3_MIN_TRACKS_PER_1300 = 10
 H3_MIN_TRACKS = 3
 """H3 needs this many heterogeneous tracks in the random sample (owner,
-2026-12-22): 10 per 1,300, because the test flags up to 6 of 1,300 by chance.
+2026-12-22): 10 per 1,300.
 The floor is the 3 tracks that H3's displacement count needs in any sample."""
 
 RETENTION_MIN_SHARE = 0.80
@@ -191,7 +194,7 @@ def block_correlation(tracks: Iterable[np.ndarray]) -> float:
 
 @dataclass(frozen=True)
 class SectionGapTest:
-    """``p_value`` is for "no two parts differ by more than the radius".
+    """``p_value`` is for "no two parts differ by more than the yardstick".
     ``gap`` is the largest noise-corrected distance between two sections (0 when
     there is one section or no gap beyond the noise). ``edges`` are the section
     boundaries in blocks of ~10 s, first and last included."""
@@ -212,7 +215,7 @@ class _Part:
 
 
 def section_gap_test(
-    patches: np.ndarray, *, knn_radius: float, correlation: float
+    patches: np.ndarray, *, yardstick: float, correlation: float
 ) -> SectionGapTest | None:
     """The section-gap test of one track or window, or None when the patches
     make fewer than two segments. ``correlation`` is :func:`block_correlation`
@@ -238,13 +241,13 @@ def section_gap_test(
         pairs = list(combinations(parts, 2))
         p = 1.0
         for a, b in pairs:
-            excess = gap_sq(a, b) - knn_radius**2
+            excess = gap_sq(a, b) - yardstick**2
             if excess <= 0:
                 continue
             spread = a.variance + b.variance
             diff = a.mean - b.mean
             along = float(((residuals @ diff) ** 2).sum()) / freedom / float(diff @ diff)
-            error = math.sqrt(4 * knn_radius**2 * along * spread + 2 * noise_sq * spread**2)
+            error = math.sqrt(4 * yardstick**2 * along * spread + 2 * noise_sq * spread**2)
             p = min(p, len(pairs) * float(norm.sf(excess / error)) if error > 0 else 0.0)
         return p
 
@@ -253,7 +256,7 @@ def section_gap_test(
     p_sections = smallest_p(parts)
     while len(parts) > 1:
         a, b = min(combinations(parts, 2), key=lambda pair: gap_sq(*pair))
-        if gap_sq(a, b) > knn_radius**2:
+        if gap_sq(a, b) > yardstick**2:
             break
         length = a.length + b.length
         a.mean = (a.length * a.mean + b.length * b.mean) / length
@@ -278,9 +281,22 @@ def benjamini_hochberg(p_values: Mapping[str, float], *, q: float = HETEROGENEIT
     return set(keys[:cutoff])
 
 
+def median_track_distance(track_means: np.ndarray) -> float:
+    """The index's yardstick: the median Euclidean distance between two tracks'
+    means, over all pairs. Unlike a nearest-neighbour radius it does not shrink
+    as the sample grows."""
+    means = np.asarray(track_means, dtype=np.float64)
+    if means.ndim != 2 or means.shape[0] < 2:
+        raise ValueError("need at least 2 track means")
+    sq = (means**2).sum(axis=1)
+    dist = np.sqrt(np.maximum(sq[:, None] + sq[None, :] - 2.0 * means @ means.T, 0.0))
+    return float(np.median(dist[np.triu_indices(len(means), 1)]))
+
+
 def median_knn_radius(track_means: np.ndarray, *, k: int = HETEROGENEITY_KNN_K) -> float:
     """Median, over tracks, of the Euclidean distance from a track's mean to its
-    ``k``-th nearest other track. Needs more than ``k`` tracks."""
+    ``k``-th nearest other track. Needs more than ``k`` tracks. Reported beside
+    the yardstick; the index does not use it."""
     means = np.asarray(track_means, dtype=np.float64)
     if means.ndim != 2 or means.shape[0] <= k:
         raise ValueError(
@@ -308,12 +324,12 @@ class HeterogeneityResult:
 def heterogeneity_index(
     tracks: Mapping[str, np.ndarray],
     *,
-    knn_radius: float,
+    yardstick: float,
     correlation: float,
     q: float = HETEROGENEITY_Q,
 ) -> dict[str, HeterogeneityResult | None]:
     """The heterogeneity index for a set of full tracks, each given as its patch
-    matrix (hop-128 tiling). ``knn_radius`` is :func:`median_knn_radius` over
+    matrix (hop-128 tiling). ``yardstick`` is :func:`median_track_distance` over
     the sample's full-track means, ``correlation`` is :func:`block_correlation`
     over the sample.
 
@@ -321,9 +337,9 @@ def heterogeneity_index(
     Benjamini-Hochberg correction runs over the tracks that have an index.
 
     The domain doc's order holds for every caller: the block correlation and the
-    noise next to the radius are read before any flag is shown."""
+    noise next to the yardstick are read before any flag is shown."""
     tests = {
-        track_id: section_gap_test(patches, knn_radius=knn_radius, correlation=correlation)
+        track_id: section_gap_test(patches, yardstick=yardstick, correlation=correlation)
         for track_id, patches in tracks.items()
     }
     discoveries = benjamini_hochberg({k: t.p_value for k, t in tests.items() if t is not None}, q=q)
@@ -362,19 +378,19 @@ def window_retention(
     full: Mapping[str, HeterogeneityResult | None],
     windows: Mapping[str, np.ndarray],
     *,
-    knn_radius: float,
+    yardstick: float,
     correlation: float,
 ) -> WindowRetention:
     """How many tracks flagged on the full track a window keeps.
 
     ``windows`` holds each flagged track's patches inside the window. The window
-    keeps a track when its own noise-corrected gap exceeds the radius: the size
+    keeps a track when its own noise-corrected gap exceeds the yardstick: the size
     is asked and not the significance, because a short window lacks the data for
     significance even when it holds both parts. A window with fewer than two
     segments keeps nothing. ``correlation`` is the full tracks' one."""
     flagged = [track_id for track_id, result in full.items() if result and result.flagged]
     kept = 0
     for track_id in flagged:
-        test = section_gap_test(windows[track_id], knn_radius=knn_radius, correlation=correlation)
-        kept += test is not None and test.gap > knn_radius
+        test = section_gap_test(windows[track_id], yardstick=yardstick, correlation=correlation)
+        kept += test is not None and test.gap > yardstick
     return WindowRetention(kept=kept, flagged=len(flagged))

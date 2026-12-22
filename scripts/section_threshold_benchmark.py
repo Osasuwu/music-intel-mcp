@@ -10,6 +10,7 @@ tracks themselves are only on the owner's PC (``section_threshold_pass.py``).
     python scripts/section_threshold_benchmark.py calibration
     python scripts/section_threshold_benchmark.py compare --set choose
     python scripts/section_threshold_benchmark.py compare --set check
+    python scripts/section_threshold_benchmark.py readings  # exploratory, added later
 
 Written down before ``compare`` was run
 ---------------------------------------
@@ -93,12 +94,32 @@ def _blocks_per_track(rng: np.random.Generator) -> int:
     return round(float(np.interp(rng.random(), u, [5, 8.8, 13, 17, 21, 25, 34])))
 
 
-def make_track(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
+def make_track(rng: np.random.Generator, story: str = "song") -> tuple[np.ndarray, np.ndarray]:
     """(patches, the same without noise): 2-3 kinds of section that return
     (verse, chorus), a slow drift, sometimes a different intro or outro, AR(1)
-    noise. The constants were fitted by hand to REAL_PASS."""
+    noise. The constants were fitted by hand to REAL_PASS. The other stories
+    are for ``readings``: noise alone, a different intro and outro only, one
+    lasting change; ``readings`` also mixes one track in ten with a lasting
+    change into the songs."""
     n = _blocks_per_track(rng) * 5 + int(rng.integers(5))
     path = np.zeros((n, DIMS))
+    if story == "song":
+        _add_song(path, rng)
+    elif story == "turn":
+        path[int(n * rng.uniform(0.25, 0.75)) :] += (
+            _direction(rng) * 1.3 * math.exp(rng.normal(0, 0.3))
+        )
+    if story in ("song", "edges"):
+        for edge in ("intro", "outro"):
+            if rng.random() < (0.3 if story == "song" else 0.7):
+                length = int(rng.integers(6, 16))
+                where = slice(0, length) if edge == "intro" else slice(n - length, n)
+                path[where] += _direction(rng) * 1.1 * math.exp(rng.normal(0, 0.3))
+    return path + _noise(n, rng), path
+
+
+def _add_song(path: np.ndarray, rng: np.random.Generator) -> None:
+    n = len(path)
     kinds = int(rng.integers(2, 4))
     size = 1.2 * math.exp(rng.normal(0, 0.3)) / math.sqrt(2)
     palette = np.stack([_direction(rng) for _ in range(kinds)]) * size
@@ -111,11 +132,9 @@ def make_track(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
         i, last = i + length, kind
     position = (np.arange(n) + 0.5) / n - 0.5
     path += position[:, None] * _direction(rng) * 0.45 * math.exp(rng.normal(0, 0.4))
-    for edge in ("intro", "outro"):
-        if rng.random() < 0.3:
-            length = int(rng.integers(6, 16))
-            where = slice(0, length) if edge == "intro" else slice(n - length, n)
-            path[where] += _direction(rng) * 1.1 * math.exp(rng.normal(0, 0.3))
+
+
+def _noise(n: int, rng: np.random.Generator) -> np.ndarray:
     rho = float(np.clip(rng.normal(0.33, 0.25), 0, 0.95))
     lag = np.abs(np.subtract.outer(np.arange(5), np.arange(5)))
     sigma = 0.55 * math.exp(rng.normal(0, 0.24)) / math.sqrt((rho**lag).sum() / 25)
@@ -124,7 +143,7 @@ def make_track(rng: np.random.Generator) -> tuple[np.ndarray, np.ndarray]:
     noise[0] = e[0]
     for t in range(1, n):
         noise[t] = rho * noise[t - 1] + math.sqrt(1 - rho**2) * e[t]
-    return path + noise * _AXES * sigma, path
+    return noise * _AXES * sigma
 
 
 def track_means(n: int, rng: np.random.Generator) -> np.ndarray:
@@ -145,8 +164,7 @@ def distances(means: np.ndarray) -> np.ndarray:
 
 def yardsticks(means: np.ndarray) -> dict[str, float]:
     r = sp.median_knn_radius(means)
-    d = distances(means)
-    middle = float(np.median(d[np.triu_indices(len(d), 1)]))
+    middle = sp.median_track_distance(means)
     return {"R": r, "1.5R": 1.5 * r, "2R": 2 * r, "D": middle, "R, part >= 25 %": r}
 
 
@@ -170,7 +188,7 @@ def gap_test(
     """(p, gap) of ``section_gap_test``; with ``min_share`` only parts that long
     are compared, after sections closer than the yardstick were pooled."""
     if min_share == 0:
-        t = sp.section_gap_test(patches, knn_radius=yardstick, correlation=correlation)
+        t = sp.section_gap_test(patches, yardstick=yardstick, correlation=correlation)
         return (1.0, 0.0) if t is None else (t.p_value, t.gap)
     blocks = sp._block_means(patches)
     if blocks is None:
@@ -244,7 +262,7 @@ def calibration() -> None:
     tracks = [make_track(rng) for _ in range(1284)]
     x = [t[0] for t in tracks]
     c = sp.block_correlation(x)
-    tests = [sp.section_gap_test(t, knn_radius=1.0, correlation=c) for t in x]
+    tests = [sp.section_gap_test(t, yardstick=1.0, correlation=c) for t in x]
     flagged = flags([t.p_value for t in tests])
 
     def q(v) -> str:
@@ -265,6 +283,51 @@ def calibration() -> None:
         k = np.array(kept)
         print(f"{name} {100 * k[flagged].mean():.0f}/{100 * k[~flagged].mean():.0f}", end=" ")
     print()
+
+
+def readings() -> None:
+    """Which story reproduces the real pass? Exploratory, after ``compare``."""
+    print("story | halves | gap  | typical pair | flagged by R, by D | kept of those flagged by R")
+    print("real  | 0.56   | 1.32 |      | 338       | A120 86 C3x30 56")
+    middle = yardsticks(track_means(1284, np.random.default_rng(0)))["D"]
+    for story in ("noise", "edges", "turn", "song", "mix"):
+        rng = np.random.default_rng(SEEDS["calibration"])
+        x = [
+            make_track(rng, "turn" if story == "mix" and i % 10 == 0 else "song")[0]
+            if story in ("song", "mix")
+            else make_track(rng, story)[0]
+            for i in range(1284)
+        ]
+        c = sp.block_correlation(x)
+        f = flags([gap_test(t, 1.0, c)[0] for t in x])
+        halves = [np.linalg.norm(t[: len(t) // 2].mean(0) - t[len(t) // 2 :].mean(0)) for t in x]
+        kept = {}
+        for w in ("A120", "C3x30"):
+            k = np.array([gap_test(t[window_rows(len(t), w)], 1.0, c)[1] > 1 for t in x])
+            kept[w] = f"{100 * k[f].mean():.0f}" if f.any() else "n/a"
+        by_middle = flags([gap_test(t, middle, c)[0] for t in x]).sum()
+        gap, typical = np.median([_gaps(t, c) for t in x], axis=0)
+        print(
+            f"{story:5} | {np.median(halves):.2f}   | {gap:.2f} | {typical:.2f} "
+            f"| {f.sum():3} {by_middle:3}  | A120 {kept['A120']} C3x30 {kept['C3x30']}"
+        )
+
+
+def _gaps(patches: np.ndarray, correlation: float) -> tuple[float, float]:
+    """The largest noise-corrected distance between two sections, and the root
+    mean square over all pairs of sections."""
+    blocks = sp._block_means(patches)
+    edges = sp._cut_sections(blocks, correlation)
+    if len(edges) == 2:
+        return 0.0, 0.0
+    means, residuals, lengths = sp._section_residuals(blocks, edges)
+    terms = [sp._section_noise_terms(k, correlation) for k in lengths]
+    noise = float((residuals**2).sum()) / sum(x[0] for x in terms)
+    sq = [
+        float(((means[i] - means[j]) ** 2).sum()) - noise * (terms[i][2] + terms[j][2])
+        for i, j in combinations(range(len(means)), 2)
+    ]
+    return math.sqrt(max(0.0, *sq)), math.sqrt(max(0.0, sum(sq) / len(sq)))
 
 
 def _replicate(seed: tuple[int, int]) -> dict[str, dict[str, tuple[float, float]]]:
@@ -348,6 +411,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("calibration")
+    sub.add_parser("readings")
     c = sub.add_parser("compare")
     c.add_argument("--set", choices=("choose", "check"), required=True)
     c.add_argument("--replicates", type=int, default=10)
@@ -355,6 +419,8 @@ def main() -> None:
     a = ap.parse_args()
     if a.cmd == "calibration":
         calibration()
+    elif a.cmd == "readings":
+        readings()
     else:
         compare(a.set, a.replicates, a.workers)
 
