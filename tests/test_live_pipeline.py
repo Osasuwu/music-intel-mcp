@@ -793,6 +793,24 @@ def test_repeat_history_capture_is_skipped_not_reanalysed(tmp_path) -> None:
     assert [e["outcome"] for e in _journal(store)] == ["accepted", "accepted"]
 
 
+def test_two_tracks_named_in_cyrillic_are_both_analysed(tmp_path) -> None:
+    """#340, the issue's repro: both keys used to become ``name_.json``, so the
+    second capture was journaled "already analysed" and dropped."""
+    store = UserStore(root=tmp_path)
+    resolver = LiveIdentityResolver()
+
+    first = _capture(store, resolver, title="Группа крови", artist="Кино")
+    second = _capture(store, resolver, title="Что такое осень", artist="ДДТ")
+    repeat = _capture(store, resolver, title="Группа крови", artist="Кино")
+
+    assert [first.outcome, second.outcome, repeat.outcome] == ["ok", "ok", "skipped"]
+    assert repeat.analysis_path == first.analysis_path
+    assert [r.track_id for r in store.list_audio_analyses()] == [
+        "name:группа крови\x1fкино",
+        "name:что такое осень\x1fддт",
+    ]
+
+
 def test_spotify_search_hit_resolved_deeper_aliases_spotify_key_to_record_key(tmp_path) -> None:
     """#326 decision 3: history is keyed spotify:, a capture resolved through
     Spotify search to an mbid is keyed mbid:; the capture links them."""

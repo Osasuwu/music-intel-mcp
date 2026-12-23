@@ -447,7 +447,7 @@ def test_write_audio_analysis_with_pool_never_touches_participant_root(tmp_path)
     store.write_audio_analysis(track_id="mbid-1", embedding=[0.1], tags={})
 
     assert store.has_audio_analysis("mbid-1") is True
-    assert (pool_root / "audio_analysis" / "mbid-1.json").exists()
+    assert [p.name[:7] for p in (pool_root / "audio_analysis").iterdir()] == ["mbid-1."]
     assert not (participant_root / "audio_analysis").exists()
 
 
@@ -517,8 +517,11 @@ def test_write_fingerprint_sanitizes_track_id(tmp_path):
 
     # Exact sanitized path: ":" and "/" both collapse to "_" and the file stays
     # a direct child of fingerprints/ (a bare `"/" not in path.name` holds for
-    # any Path and would pass with the sanitizer removed).
-    assert path == tmp_path / "fingerprints" / "mbid_abc_def.json"
+    # any Path and would pass with the sanitizer removed). The rest is the
+    # start of the key's SHA-256 (#340), a literal because stored files are found
+    # by it: another hash or length would orphan every one of them.
+    name = "mbid_abc_def.ed515ee09dd71770794442e2f3b5ae21.json"
+    assert path == tmp_path / "fingerprints" / name
     assert path.exists()
 
 
@@ -553,7 +556,7 @@ def test_write_fingerprint_with_pool_never_touches_participant_root(tmp_path):
 
     store.write_fingerprint(track_id="mbid-1", fingerprint=[1, 2], duration_s=5.0)
 
-    assert (pool_root / "fingerprints" / "mbid-1.json").exists()
+    assert [p.name[:7] for p in (pool_root / "fingerprints").iterdir()] == ["mbid-1."]
     assert not (participant_root / "fingerprints").exists()
 
 

@@ -340,7 +340,7 @@ def run_stream_decode_capture(
         classifier=classifier,
     )
 
-    store.write_audio_analysis(
+    analysis_path = store.write_audio_analysis(
         track_id=track_id,
         embedding=inference.embedding,
         tags=inference.tags,
@@ -365,7 +365,7 @@ def run_stream_decode_capture(
     return StreamDecodeCaptureResult(
         track_id=track_id,
         inference=inference,
-        analysis_path=store.audio_analysis_path(track_id),
+        analysis_path=analysis_path,
         outcome="ok",
     )
 

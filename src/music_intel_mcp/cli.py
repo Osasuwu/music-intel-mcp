@@ -1644,6 +1644,7 @@ def _cmd_automated_playback_consent(args: argparse.Namespace) -> int:
 
 
 def _cmd_migrate_audio_analysis_keys(args: argparse.Namespace) -> int:
+    from .record_filenames import migrate_record_filenames
     from .store import migrate_audio_analysis_keys
 
     store = _open_store(args)
@@ -1658,6 +1659,18 @@ def _cmd_migrate_audio_analysis_keys(args: argparse.Namespace) -> int:
             )
         else:
             print(f"  conflict: {old_id} -> {new_id} (target already exists, left untouched)")
+
+    names = migrate_record_filenames(store)
+    print(f"renamed {names.renamed} files")
+    for path in names.conflicts:
+        print(f"  not renamed: {path} (its track already has a file under the new name)")
+    print(
+        f"{names.collision_skips} captures skipped because another track's file had the same "
+        f"name (#340); {names.tracks_without_analysis} tracks still have no analysis and are "
+        "picked up on their next play"
+    )
+    if names.unreadable_journal_lines:
+        print(f"  {names.unreadable_journal_lines} journal lines could not be read")
     return 0
 
 
@@ -2620,8 +2633,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_migrate_keys = sub.add_parser(
         "migrate-audio-analysis-keys",
         help=(
-            "one-shot rename of bare-key audio-analysis files to the prefixed "
-            "canonical_track_id form (#158 AC4)"
+            "one-shot, safe to repeat: rename bare-key audio-analysis files to the prefixed "
+            "canonical_track_id form (#158 AC4), then give every analysis and fingerprint "
+            "file, root and pool, its collision-free name (#340)"
         ),
     )
     p_migrate_keys.add_argument(
