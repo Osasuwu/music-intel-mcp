@@ -59,7 +59,7 @@ from .models import ListenEvent, TrackRef
 from .replay_capture import RMS_SILENCE_THRESHOLD
 from .replay_queue import MIN_VALID_PLAYS, _index_events
 from .section_probe import section_probe_dir
-from .shared_store import canonical_track_id, encode_cache_key
+from .shared_store import cache_path, canonical_track_id
 from .store import UserStore, is_participant_root
 from .stream_decode import VideoUnavailableError, redact_urls
 
@@ -121,7 +121,7 @@ def offline_sample_path(store: UserStore) -> Path:
 
 
 def offline_track_path(store: UserStore, track_id: str) -> Path:
-    return offline_dir(store) / f"{encode_cache_key(track_id)}.npz"
+    return cache_path(offline_dir(store), track_id, ".npz")
 
 
 # --------------------------------------------------------------------------- #

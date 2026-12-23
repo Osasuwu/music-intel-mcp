@@ -52,7 +52,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from .models import ArtistRef, MarqueeEntry
-from .shared_store import encode_cache_key
+from .shared_store import cache_path
 from .store import resolve_data_root
 
 # Env metadata for the production index (values/paths live in .env / host env).
@@ -208,7 +208,7 @@ class ArtistIdentityCache:
         return self.root / "artist_identity" / f"v{self.schema_version}"
 
     def _path(self, input_key: str) -> Path:
-        return self.cache_dir / f"{encode_cache_key(input_key)}.json"
+        return cache_path(self.cache_dir, input_key)
 
     def get(self, input_key: str) -> ResolvedArtist | None:
         path = self._path(input_key)

@@ -205,6 +205,26 @@ def test_resolver_caches_acoustid_low_score_miss(tmp_path: Path):
     assert cache.get("acoustid:fp1") is True
 
 
+def test_an_acoustid_miss_does_not_stop_the_waterfall(tmp_path: Path):
+    """With the length a real fingerprint has. The miss is cached under it, and
+    a failing write or lookup there used to lose the whole capture."""
+    fingerprint = "AQADtEmUaEkS" * 250
+    acoustid = InMemoryAcoustIdSource()  # no match
+    resolver = LiveIdentityResolver(
+        acoustid_source=acoustid,
+        mb_name_search=InMemoryMusicBrainzNameSearchSource({("Song", "Artist"): "M-2"}),
+        negative_cache=LiveNegativeCache(tmp_path, now=lambda: T0),
+    )
+
+    for _ in range(2):
+        ident = resolver.resolve(
+            title="Song", artist="Artist", fingerprint=fingerprint, duration_s=120
+        )
+        assert (ident.mbid, ident.level, ident.rung_errors) == ("M-2", "mb_name", [])
+
+    assert acoustid.calls == [fingerprint]  # the second time the miss was cached
+
+
 def test_resolver_skips_acoustid_lookup_on_cached_negative(tmp_path: Path):
     cache = LiveNegativeCache(tmp_path, now=lambda: T0)
     cache.put("acoustid:fp1", reason="acoustid_no_high_score_match")

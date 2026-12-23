@@ -32,7 +32,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, ConfigDict, Field
 
 from .models import TrackRef
-from .store import resolve_data_root
+from .store import record_filename, resolve_data_root
 
 DEFAULT_TTL_DAYS = 90
 
@@ -100,13 +100,21 @@ def canonical_track_id(track: TrackRef) -> str:
     return f"name:{track.name.casefold()}\x1f{track.artist.casefold()}"
 
 
-def encode_cache_key(key: str) -> str:
-    """Percent-encode a canonical id into a collision-free filename stem.
+def cache_path(directory: Path, key: str, suffix: str = ".json") -> Path:
+    """The file of one cache entry in ``directory``, for a key of any length and
+    script. It has the name an analysis has (:func:`~.store.record_filename`).
 
-    Any canonical id round-trips — including the ``name:<n>\\x1f<a>`` fallback,
-    whose ``\\x1f`` separator and spaces are not filesystem-safe. Shared by the
-    metadata cache and the identity cache (#61)."""
-    return quote(key, safe="")
+    Entries used to be named by the percent-encoded key alone. A key too long
+    for the file system (an AcoustID miss is keyed by the whole fingerprint,
+    thousands of characters) could be neither written nor looked up, and the
+    error took the live capture with it. An entry that exists under its old name
+    is still the one returned, for reading and for writing, so nothing stored is
+    lost and a key never has two files."""
+    old = directory / f"{quote(key, safe='', errors='surrogatepass')}{suffix}"
+    # os.path.exists: for a name past the limit, Path.exists can raise.
+    if os.path.exists(old):
+        return old
+    return directory / record_filename(key, suffix)
 
 
 # --------------------------------------------------------------------------- #
@@ -403,8 +411,8 @@ class MetadataCache:
     """Local materialisation of pulled shared-store records.
 
     Lives under ``<data root>/cache/<track_id>.json``. Regenerable and
-    gitignored; filenames are percent-encoded so any canonical id (including the
-    ``name:<n>\\x1f<a>`` fallback) round-trips collision-free.
+    gitignored; files are named by :func:`cache_path`, which takes any canonical
+    id, the ``name:<n>\\x1f<a>`` fallback included.
     """
 
     def __init__(self, root: str | Path | None = None) -> None:
@@ -415,7 +423,7 @@ class MetadataCache:
         return self.root / "cache"
 
     def _path(self, track_id: str) -> Path:
-        return self.cache_dir / f"{encode_cache_key(track_id)}.json"
+        return cache_path(self.cache_dir, track_id)
 
     def read(self, track_id: str) -> TrackMetadataRecord | None:
         path = self._path(track_id)
