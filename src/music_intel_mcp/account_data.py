@@ -33,6 +33,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from .ingest import source_files
 from .models import (
     AlbumRef,
     ArtistRef,
@@ -52,9 +53,16 @@ _PLAYLIST_GLOB = "Playlist*.json"
 _MARQUEE_FILE = "Marquee.json"
 _TRACK_URI_PREFIX = "spotify:track:"
 
-# YourLibrary keys we map into typed signals — everything else in the object is
-# drop-accounted (counted, never imported) so a schema drift is loud, not silent.
-_MAPPED_LIBRARY_KEYS = frozenset({"tracks", "albums", "artists", "bannedArtists"})
+# YourLibrary keys we map into typed signals, each with the ``Library`` part it
+# fills — everything else in the object is drop-accounted (counted, never
+# imported) so a schema drift is loud, not silent.
+_MAPPED_LIBRARY_KEYS = {
+    "tracks": "liked_tracks",
+    "albums": "saved_albums",
+    "artists": "followed_artists",
+    "bannedArtists": "banned_artists",
+}
+_LIBRARY_PARTS = (*_MAPPED_LIBRARY_KEYS.values(), "playlists", "marquee")
 
 
 @dataclass
@@ -63,10 +71,14 @@ class AccountDataStats:
     silent. ``dropped_keys`` counts each unmapped ``YourLibrary`` key by its
     source name (bannedTracks/shows/episodes/podcastChapters/other, …);
     ``dropped_non_track_playlist_uris`` counts playlist items whose URI is not a
-    ``spotify:track:`` (episodes, local files)."""
+    ``spotify:track:`` (episodes, local files). ``unread_parts`` names the
+    ``Library`` parts the export did not answer for, because their file or their
+    key was not there; a key that is there with nothing in it is an answer, and
+    is not listed (#339)."""
 
     dropped_keys: dict[str, int] = field(default_factory=dict)
     dropped_non_track_playlist_uris: int = 0
+    unread_parts: set[str] = field(default_factory=set)
 
     def _drop_key(self, key: str, count: int) -> None:
         if count:
@@ -140,6 +152,7 @@ def load_your_library_file(
         if key in _MAPPED_LIBRARY_KEYS:
             continue
         stats._drop_key(key, len(value) if isinstance(value, list) else 1)
+    stats.unread_parts.update(part for key, part in _MAPPED_LIBRARY_KEYS.items() if key not in data)
 
     return ParsedYourLibrary(
         liked_tracks=liked_tracks,
@@ -177,6 +190,8 @@ def load_playlists_file(
     losslessly; non-track items are drop-accounted on ``stats``."""
     stats = stats if stats is not None else AccountDataStats()
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if "playlists" not in data:
+        stats.unread_parts.add("playlists")
     playlists: list[Playlist] = []
     for pl in data.get("playlists", []):
         items = [item for row in pl.get("items", []) if (item := _playlist_item(row, stats))]
@@ -213,27 +228,39 @@ def load_account_data(
     """Load a whole Account Data export directory into a :class:`~.models.Library`.
 
     Missing per-file inputs are tolerated (a partial export still imports what it
-    has): only files present are parsed. ``now`` stamps ``imported_at``; pass
-    ``stats`` to receive the drop ledger. Playlists come from every
-    ``Playlist*.json`` (Spotify chunks large libraries into Playlist1/2/…)."""
+    has): only files present are parsed, and the parts of a missing one go to
+    ``stats.unread_parts`` so a caller about to replace a stored library can see
+    what this one does not cover (:func:`stored_parts_not_covered`). None of the
+    files there -> :class:`~.ingest.ImportSourceError`. ``now`` stamps
+    ``imported_at``; pass ``stats`` to receive the drop ledger. Playlists come
+    from every ``Playlist*.json`` (Spotify chunks large libraries into
+    Playlist1/2/…)."""
     stats = stats if stats is not None else AccountDataStats()
     root = Path(directory)
+    source_files(root, _YOUR_LIBRARY_FILE, _PLAYLIST_GLOB, _MARQUEE_FILE)
 
     lib_path = root / _YOUR_LIBRARY_FILE
-    parsed = (
-        load_your_library_file(lib_path, stats=stats)
-        if lib_path.exists()
-        else ParsedYourLibrary(
+    if lib_path.exists():
+        parsed = load_your_library_file(lib_path, stats=stats)
+    else:
+        stats.unread_parts.update(_MAPPED_LIBRARY_KEYS.values())
+        parsed = ParsedYourLibrary(
             liked_tracks=[], followed_artists=[], banned_artists=[], saved_albums=[]
         )
-    )
 
+    playlist_paths = sorted(root.glob(_PLAYLIST_GLOB))
+    if not playlist_paths:
+        stats.unread_parts.add("playlists")
     playlists: list[Playlist] = []
-    for pl_file in sorted(root.glob(_PLAYLIST_GLOB)):
+    for pl_file in playlist_paths:
         playlists.extend(load_playlists_file(pl_file, stats=stats))
 
     marquee_path = root / _MARQUEE_FILE
-    marquee = load_marquee_file(marquee_path) if marquee_path.exists() else []
+    if marquee_path.exists():
+        marquee = load_marquee_file(marquee_path)
+    else:
+        stats.unread_parts.add("marquee")
+        marquee = []
 
     return Library(
         header=LibraryHeader(source=SOURCE, exported_at=exported_at, imported_at=now),
@@ -244,6 +271,22 @@ def load_account_data(
         playlists=playlists,
         marquee=marquee,
     )
+
+
+def stored_parts_not_covered(
+    prior: Library | None, new: Library, stats: AccountDataStats
+) -> dict[str, int]:
+    """What replacing ``prior`` with ``new`` would drop without the export having
+    said so (#339): ``{part: stored rows}`` for every stored part the export did
+    not answer for, and for all stored parts when ``new`` holds no row at all.
+    Empty when nothing is stored, or every stored part was read."""
+    if prior is None:
+        return {}
+    stored = {part: len(getattr(prior, part)) for part in _LIBRARY_PARTS}
+    read_nothing = not any(getattr(new, part) for part in _LIBRARY_PARTS)
+    return {
+        part: n for part, n in stored.items() if n and (read_nothing or part in stats.unread_parts)
+    }
 
 
 # --------------------------------------------------------------------------- #

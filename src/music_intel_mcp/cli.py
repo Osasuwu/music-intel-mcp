@@ -69,6 +69,7 @@ from .account_data import (
     diff_libraries,
     load_account_data,
     preserve_import_timestamp,
+    stored_parts_not_covered,
 )
 from .account_history import (
     AccountHistoryStats,
@@ -85,7 +86,7 @@ from .audio import AcousticBrainzDump, AudioFeatureSource
 from .backfill_playlist import run_continuous_backfill
 from .continuous_capture import run_continuous_capture
 from .identity import IdentityCache, IdentityResolver, MusicBrainzIsrcIndex
-from .ingest import IngestStats, dedup_events, load_ifttt_dir
+from .ingest import ImportSourceError, IngestStats, dedup_events, load_ifttt_dir
 from .live_identity import (
     AcoustIdApiSource,
     LiveIdentityResolver,
@@ -95,6 +96,7 @@ from .live_identity import (
 )
 from .live_pipeline import run_live_capture_spike
 from .mb_dump import build_artist_mbid_tsv, build_isrc_mbid_tsv
+from .models import ListenEvent
 from .replay_queue import DEFAULT_REPLAY_QUEUE_CAP, MIN_VALID_PLAYS
 from .scene import (
     CompositeTagSource,
@@ -296,6 +298,31 @@ def _cmd_import_ifttt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _refuses_empty_import(
+    args: argparse.Namespace,
+    *,
+    imported: list[ListenEvent],
+    before: list[ListenEvent],
+    supersedes: frozenset[str],
+    skipped: int,
+) -> bool:
+    """Whether an importer that replaces its own rows must stop, because it read
+    no play while the history holds rows it would drop (#339). "Read nothing" is
+    what a wrong folder or a changed export format looks like, so it is not taken
+    for an empty history unless ``--allow-empty`` says it is one. Prints why."""
+    if imported or args.allow_empty:
+        return False
+    at_stake = sum(1 for e in before if e.source in supersedes)
+    if not at_stake:
+        return False
+    print(
+        f"error: no plays read from {args.source} ({skipped} rows skipped), and importing that "
+        f"would drop {at_stake} stored plays from {sorted(supersedes)} -- history.jsonl is "
+        "unchanged. Check the path and the export format, or pass --allow-empty to drop them."
+    )
+    return True
+
+
 def _cmd_import_spotify(args: argparse.Namespace) -> int:
     store = _open_store(args)
     before = store.load_history()
@@ -304,6 +331,14 @@ def _cmd_import_spotify(args: argparse.Namespace) -> int:
     # every row of a participant's own export is organic listening -- the
     # replay ledger is an audit of the replay account, not applied here.
     imported = load_spotify_extended_dir(args.source, stats=stats)
+    if _refuses_empty_import(
+        args,
+        imported=imported,
+        before=before,
+        supersedes=SPOTIFY_SUPERSEDES,
+        skipped=stats.total_skipped,
+    ):
+        return 2
     # Source-scoped supersede (decision 23fcf92c): the authoritative Spotify export
     # replaces the thin IFTTT rows and any prior run of this importer — a play
     # logged by both is the *same* play — while events from every other source are
@@ -360,6 +395,14 @@ def _cmd_import_youtube(args: argparse.Namespace) -> int:
     before = store.load_history()
     stats = YoutubeMusicStats()
     imported = load_watch_history_file(args.source, stats=stats)
+    if _refuses_empty_import(
+        args,
+        imported=imported,
+        before=before,
+        supersedes=YOUTUBE_SUPERSEDES,
+        skipped=stats.total_skipped,
+    ):
+        return 2
     # Self-referential supersede (#164): no prior source overlaps YouTube Music
     # watch history, so this only ever displaces a prior run of this importer —
     # unlike import-spotify there is no cross-source displacement, so no #93-style
@@ -398,6 +441,15 @@ def _cmd_import_account(args: argparse.Namespace) -> int:
 
     stats = AccountDataStats()
     library = load_account_data(args.source, now=datetime.now(UTC), stats=stats)
+    uncovered = stored_parts_not_covered(prior, library, stats)
+    if uncovered and not args.allow_empty:
+        parts = " ".join(f"{part}={n}" for part, n in uncovered.items())
+        print(
+            f"error: {args.source} says nothing about parts of the stored library, and importing "
+            f"it would drop them ({parts}) -- library.json is unchanged. Check the path and the "
+            "export's files, or pass --allow-empty to drop them."
+        )
+        return 2
     diff = diff_libraries(prior, library)
     # Idempotency: an unchanged export must re-write byte-identically, so carry the
     # prior imported_at forward when nothing else changed (the wall-clock now would
@@ -2022,6 +2074,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
     )
+    _add_allow_empty(p_import_spotify)
     p_import_spotify.set_defaults(func=_cmd_import_spotify)
 
     p_import_youtube = sub.add_parser(
@@ -2038,6 +2091,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)",
     )
+    _add_allow_empty(p_import_youtube)
     p_import_youtube.set_defaults(func=_cmd_import_youtube)
 
     p_import_account = sub.add_parser(
@@ -2069,6 +2123,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="MusicBrainz artist-URI->MBID index TSV for the report-only artist "
         "coverage measure (#102; default: $MUSICBRAINZ_ARTIST_INDEX)",
     )
+    _add_allow_empty(p_import_account)
     p_import_account.set_defaults(func=_cmd_import_account)
 
     p_import_account_history = sub.add_parser(
@@ -2671,6 +2726,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_allow_empty(parser: argparse.ArgumentParser) -> None:
+    """The explicit wipe for the importers that replace their own rows (#339)."""
+    parser.add_argument(
+        "--allow-empty",
+        action="store_true",
+        help="drop the stored rows this import replaces even when the export has none for them "
+        "(refused by default; a missing source is an error either way)",
+    )
+
+
 def _add_pool_dir(parser: argparse.ArgumentParser) -> None:
     """Give every (sub)command that takes ``--data-dir`` a ``--pool-dir`` too
     (#263), so no store-opening command can be added without it. Walks nested
@@ -2702,7 +2767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except PoolNotConfiguredError as exc:
+    except (ImportSourceError, PoolNotConfiguredError) as exc:
         print(f"error: {exc}")
         return 2
 

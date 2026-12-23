@@ -62,7 +62,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .ingest import dedup_events
+from .ingest import dedup_events, source_files
 from .models import ListenEvent, PlayContext, TrackRef
 
 SOURCE = "spotify_account_history"
@@ -216,15 +216,15 @@ def load_account_history_dir(
     newest existing ``spotify_extended`` play. ``existing_events`` (typically
     the current ``history.jsonl``) supplies both the spotify_id lookup and the
     cutoff; pass none to import everything (no ESH history yet). Idempotent:
-    re-running against the same ``existing_events`` yields the same list."""
-    root = Path(directory)
+    re-running against the same ``existing_events`` yields the same list. No
+    export file there -> :class:`~.ingest.ImportSourceError`."""
     stats = stats if stats is not None else AccountHistoryStats()
     existing = list(existing_events)
     lookup, ambiguous_count = build_spotify_id_lookup(existing)
     stats.ambiguous_lookup_keys = ambiguous_count
     cutoff = max_spotify_extended_played_at(existing)
     events: list[ListenEvent] = []
-    for jsonfile in sorted(root.glob(pattern)):
+    for jsonfile in source_files(directory, pattern):
         events.extend(
             load_account_history_file(jsonfile, lookup=lookup, cutoff=cutoff, stats=stats)
         )

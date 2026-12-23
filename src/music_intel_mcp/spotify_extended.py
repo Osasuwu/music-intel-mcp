@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from .automated_playback import AUTOMATED_PLAYBACK_SOURCE
-from .ingest import dedup_events
+from .ingest import dedup_events, source_files
 from .models import ListenEvent, PlayContext, TrackRef
 
 LedgerWindows = Sequence[tuple[datetime, datetime]]
@@ -199,11 +199,11 @@ def load_spotify_extended_dir(
     deduped, time-sorted history. Idempotent: re-running yields the same list.
     Pass a ``stats`` to receive skip counts across the whole directory. Pass
     ``ledger_windows`` (#167 AC2) to tag rows falling inside a replay loop's
-    window as agent-originated."""
-    root = Path(directory)
+    window as agent-originated. No export file there ->
+    :class:`~.ingest.ImportSourceError`."""
     stats = stats if stats is not None else SpotifyExtendedStats()
     events: list[ListenEvent] = []
-    for jsonfile in sorted(root.glob(pattern)):
+    for jsonfile in source_files(directory, pattern):
         events.extend(
             load_spotify_extended_file(jsonfile, stats=stats, ledger_windows=ledger_windows)
         )
