@@ -18,6 +18,7 @@ import pytest
 
 from music_intel_mcp.cli import build_parser, main
 from music_intel_mcp.models import (
+    AlbumRef,
     ArtistRef,
     Library,
     LibraryHeader,
@@ -61,7 +62,7 @@ def _library() -> Library:
         liked_tracks=[track],
         banned_artists=[ArtistRef(name="Banned")],
         followed_artists=[ArtistRef(name="Followed")],
-        saved_albums=[],
+        saved_albums=[AlbumRef(name="Saved")],
         playlists=[Playlist(name="Mix", items=[PlaylistItem(track=track)])],
         marquee=[MarqueeEntry(artist_name="Artist", segment="Super Listeners")],
     )
@@ -127,7 +128,10 @@ def _rowless_source(command: str, directory: Path) -> Path:
     if command == "import-youtube":
         _write(directory / "watch-history.json", [{"header": "YouTube Musik", "title": "x"}])
         return directory / "watch-history.json"
-    _write(directory / "YourLibrary.json", {"tracks": [], "artists": [], "bannedArtists": []})
+    _write(
+        directory / "YourLibrary.json",
+        {"tracks": [], "albums": [], "artists": [], "bannedArtists": []},
+    )
     _write(directory / "Playlist1.json", {"playlists": []})
     _write(directory / "Marquee.json", [])
     return directory
@@ -145,6 +149,18 @@ def test_an_import_that_read_nothing_keeps_the_stored_rows(command, tmp_path, ca
     out = capsys.readouterr().out
     assert out.startswith("error: ")
     assert "--allow-empty" in out
+
+
+def test_a_rowless_spotify_import_keeps_ifttt_plays_too(tmp_path):
+    """It replaces IFTTT's thinner rows as well, so a store that has only those
+    is as exposed as one with an earlier export."""
+    root = tmp_path / "root"
+    UserStore(root=root).append_events([_play("ifttt", "A")])
+    source = _rowless_source("import-spotify", tmp_path / "export")
+
+    assert _run("import-spotify", source, root) == 2
+
+    assert [e.source for e in UserStore(root=root).load_history()] == ["ifttt"]
 
 
 def test_allow_empty_drops_only_the_rows_the_import_owns(tmp_path):
@@ -191,7 +207,7 @@ def _account_export(directory: Path) -> Path:
     )
     _write(
         directory / "Playlist1.json",
-        {"playlists": [{"name": "New", "items": []}]},
+        {"playlists": [{"name": "New", "items": [{"track": {"trackUri": "spotify:track:new1"}}]}]},
     )
     _write(directory / "Marquee.json", [{"artistName": "New", "segment": "Light Listeners"}])
     return directory
@@ -200,7 +216,10 @@ def _account_export(directory: Path) -> Path:
 @pytest.mark.parametrize(
     ("missing", "names_lost"),
     [
-        ("YourLibrary.json", ["liked_tracks=1", "followed_artists=1", "banned_artists=1"]),
+        (
+            "YourLibrary.json",
+            ["liked_tracks=1", "saved_albums=1", "followed_artists=1", "banned_artists=1"],
+        ),
         ("Playlist1.json", ["playlists=1"]),
         ("Marquee.json", ["marquee=1"]),
     ],
@@ -222,21 +241,59 @@ def test_import_account_refuses_an_export_missing_a_stored_part(
     assert [name for name in names_lost if name not in out] == []
 
 
-def test_import_account_refuses_a_library_file_without_a_stored_key(tmp_path, capsys):
-    """A renamed key is a part the export did not answer for, not an empty one."""
+@pytest.mark.parametrize(
+    ("file", "old", "new", "part"),
+    [
+        ("YourLibrary.json", '"tracks"', '"likedTracks"', "liked_tracks"),
+        ("YourLibrary.json", '"track"', '"trackName"', "liked_tracks"),
+        ("Playlist1.json", '"playlists"', '"lists"', "playlists"),
+        ("Playlist1.json", '"items"', '"tracks"', "playlists"),
+        ("Playlist1.json", '"trackUri"', '"uri"', "playlists"),
+        ("Marquee.json", '"artistName"', '"name"', "marquee"),
+    ],
+)
+def test_import_account_refuses_a_stored_part_whose_key_was_renamed(
+    file, old, new, part, tmp_path, capsys
+):
+    """A renamed key, of the part or inside its rows, is a part the export did
+    not answer for, not an empty one: taken as read it would replace the stored
+    rows with nothing, or with blank ones."""
     root = tmp_path / "root"
     before = _seed(root)
     source = _account_export(tmp_path / "export")
-    library = json.loads((source / "YourLibrary.json").read_text(encoding="utf-8"))
-    library["likedTracks"] = library.pop("tracks")
-    _write(source / "YourLibrary.json", library)
+    text = (source / file).read_text(encoding="utf-8")
+    assert old in text
+    (source / file).write_text(text.replace(old, new), encoding="utf-8")
 
     assert _run("import-account", source, root) == 2
 
     assert _stored(root) == before
-    out = capsys.readouterr().out
-    assert "liked_tracks=1" in out
-    assert "followed_artists" not in out
+    assert f"({part}=1)" in capsys.readouterr().out
+
+
+def test_import_account_refuses_a_marquee_file_that_is_not_a_list(tmp_path, capsys):
+    root = tmp_path / "root"
+    before = _seed(root)
+    source = _account_export(tmp_path / "export")
+    _write(source / "Marquee.json", {})
+
+    assert _run("import-account", source, root) == 2
+
+    assert _stored(root) == before
+    assert "(marquee=1)" in capsys.readouterr().out
+
+
+def test_import_account_takes_an_export_missing_a_part_that_was_never_stored(tmp_path, capsys):
+    """Nothing is lost, so it goes through, and says which part it did not get."""
+    root = tmp_path / "root"
+    UserStore(root=root).write_library(_library().model_copy(update={"marquee": []}))
+    source = _account_export(tmp_path / "export")
+    (source / "Marquee.json").unlink()
+
+    assert _run("import-account", source, root) == 0
+
+    assert [t.name for t in UserStore(root=root).load_library().liked_tracks] == ["New"]
+    assert "not in a known format: ['marquee']" in capsys.readouterr().out
 
 
 def test_import_account_takes_an_explicitly_empty_part_as_the_answer(tmp_path):

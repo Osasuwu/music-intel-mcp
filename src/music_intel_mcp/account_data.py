@@ -62,6 +62,13 @@ _MAPPED_LIBRARY_KEYS = {
     "artists": "followed_artists",
     "bannedArtists": "banned_artists",
 }
+# The key that names one row of each: rows that all lack it are a changed format.
+_LIBRARY_ROW_KEYS = {
+    "tracks": "track",
+    "albums": "album",
+    "artists": "name",
+    "bannedArtists": "name",
+}
 _LIBRARY_PARTS = (*_MAPPED_LIBRARY_KEYS.values(), "playlists", "marquee")
 
 
@@ -72,9 +79,9 @@ class AccountDataStats:
     source name (bannedTracks/shows/episodes/podcastChapters/other, …);
     ``dropped_non_track_playlist_uris`` counts playlist items whose URI is not a
     ``spotify:track:`` (episodes, local files). ``unread_parts`` names the
-    ``Library`` parts the export did not answer for, because their file or their
-    key was not there; a key that is there with nothing in it is an answer, and
-    is not listed (#339)."""
+    ``Library`` parts the export did not answer for: their file, their key, or
+    the key that names a row in every one of their rows was not there. A part
+    that is there with nothing in it is an answer, and is not listed (#339)."""
 
     dropped_keys: dict[str, int] = field(default_factory=dict)
     dropped_non_track_playlist_uris: int = 0
@@ -103,6 +110,11 @@ class ParsedYourLibrary(BaseModel):
 def _str(value: object) -> str:
     """Normalise a JSON value to a stripped string (``None`` -> ``""``)."""
     return "" if value is None else str(value).strip()
+
+
+def _none_has(rows: list, key: str) -> bool:
+    """Whether there are rows and every one lacks ``key`` (#339)."""
+    return bool(rows) and not any(isinstance(row, dict) and key in row for row in rows)
 
 
 def _spotify_id_from_uri(uri: str, prefix: str) -> str | None:
@@ -152,7 +164,11 @@ def load_your_library_file(
         if key in _MAPPED_LIBRARY_KEYS:
             continue
         stats._drop_key(key, len(value) if isinstance(value, list) else 1)
-    stats.unread_parts.update(part for key, part in _MAPPED_LIBRARY_KEYS.items() if key not in data)
+    stats.unread_parts.update(
+        part
+        for key, part in _MAPPED_LIBRARY_KEYS.items()
+        if key not in data or _none_has(data[key], _LIBRARY_ROW_KEYS[key])
+    )
 
     return ParsedYourLibrary(
         liked_tracks=liked_tracks,
@@ -190,10 +206,12 @@ def load_playlists_file(
     losslessly; non-track items are drop-accounted on ``stats``."""
     stats = stats if stats is not None else AccountDataStats()
     data = json.loads(Path(path).read_text(encoding="utf-8"))
-    if "playlists" not in data:
+    source = data.get("playlists", [])
+    tracks = [row["track"] for pl in source for row in pl.get("items", []) if row.get("track")]
+    if "playlists" not in data or _none_has(source, "items") or _none_has(tracks, "trackUri"):
         stats.unread_parts.add("playlists")
     playlists: list[Playlist] = []
-    for pl in data.get("playlists", []):
+    for pl in source:
         items = [item for row in pl.get("items", []) if (item := _playlist_item(row, stats))]
         playlists.append(
             Playlist(
@@ -207,11 +225,18 @@ def load_playlists_file(
     return playlists
 
 
-def load_marquee_file(path: str | Path) -> list[MarqueeEntry]:
+def load_marquee_file(
+    path: str | Path, *, stats: AccountDataStats | None = None
+) -> list[MarqueeEntry]:
     """Parse ``Marquee.json`` (a JSON array of ``{artistName, segment}``) into
     verbatim :class:`~.models.MarqueeEntry` objects. The source carries no artist
-    URI, and the segment string is stored as-is."""
+    URI, and the segment string is stored as-is. Any other shape is an unread
+    part on ``stats``."""
+    stats = stats if stats is not None else AccountDataStats()
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list) or _none_has(data, "artistName"):
+        stats.unread_parts.add("marquee")
+        return []
     return [
         MarqueeEntry(artist_name=_str(row.get("artistName")), segment=_str(row.get("segment")))
         for row in data
@@ -257,7 +282,7 @@ def load_account_data(
 
     marquee_path = root / _MARQUEE_FILE
     if marquee_path.exists():
-        marquee = load_marquee_file(marquee_path)
+        marquee = load_marquee_file(marquee_path, stats=stats)
     else:
         stats.unread_parts.add("marquee")
         marquee = []

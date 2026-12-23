@@ -467,6 +467,8 @@ def _cmd_import_account(args: argparse.Namespace) -> int:
         f"playlists={len(library.playlists)} ({n_playlist_tracks} tracks) "
         f"marquee={len(library.marquee)}"
     )
+    if stats.unread_parts:
+        print(f"  not in this export, or not in a known format: {sorted(stats.unread_parts)}")
     print(
         f"  diff vs prior: likes +{diff.likes_added}/-{diff.likes_removed} "
         f"bans +{diff.bans_added}/-{diff.bans_removed} "
