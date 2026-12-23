@@ -10,10 +10,13 @@ four seams the harness adds on top of production code:
    never ``absent`` (the silent-drop the harness must reconstruct itself);
 4. the epoch-invariance guard trips when the epoch mask is perturbed between
    runs (decision ``77111ce0`` — filtering must never move an epoch boundary).
+
+Plus the run itself (#315): each floor's results are on disk before the next floor starts.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
@@ -254,3 +257,92 @@ def test_evening_peak_fails_outside_tolerance():
 
 def test_evening_peak_fails_on_empty_histogram():
     assert _evening_peak_survives({str(h): 0 for h in range(24)}) is False
+
+
+# --------------------------------------------------------------------------- #
+# 6. rows on disk as the sweep goes (#315)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def small_sweep(monkeypatch, tmp_path):
+    """The real CLI on 40 synthetic plays and three floors, with the upstream root given.
+    Returns the arguments without ``--out``, and what each derivation found on disk:
+    three calls in ``_run_floors``, then two (the halves) per floor in ``build_report``."""
+    import sweep_validity_floor as sweep
+
+    from music_intel_mcp.models import ListenEvent, TrackRef
+    from music_intel_mcp.shared_store import canonical_track_id
+    from music_intel_mcp.store import UserStore
+
+    track = TrackRef(mbid="mbid-a", name="Track A", artist="Artist A")
+    # Every other play is short, so that the floors differ: 40 valid plays at 0 ms, 20 above.
+    events = [
+        ListenEvent(
+            track=track,
+            played_at=datetime(2025, 1, 6 + i % 5, 2, i, tzinfo=UTC),
+            source="spotify_extended",
+            context=PlayContext(ms_played=200_000 if i % 2 else 1_000),
+        )
+        for i in range(40)
+    ]
+    data = tmp_path / "data"
+    UserStore(root=data).replace_history(events)
+    members = {"root": [canonical_track_id(track)]}
+    monkeypatch.setattr(sweep, "_reconstruct_members", lambda *args: (members, {}, CTX, {}))
+    monkeypatch.setattr(
+        sweep, "FLOOR_CONFIGS", [("a", 0, False), ("b", 30_000, False), ("c", 60_000, False)]
+    )
+    on_disk = []
+    real_derive = sweep.derive_temporal_roots
+
+    def derive(*args, **kwargs):
+        (path,) = tmp_path.rglob("sweep_floors.jsonl")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        on_disk.append([json.loads(line) for line in lines])
+        return real_derive(*args, **kwargs)
+
+    monkeypatch.setattr(sweep, "derive_temporal_roots", derive)
+    argv = ["--data-dir", str(data)]
+    for flag in ("--ab-index", "--mb-index", "--shared-store-path"):
+        argv += [flag, str(tmp_path / f"no{flag}")]
+    return argv, on_disk
+
+
+def test_a_floor_is_on_disk_before_the_next_one_starts(monkeypatch, tmp_path, small_sweep):
+    import sweep_validity_floor as sweep
+
+    argv, on_disk = small_sweep
+    monkeypatch.setenv("EXP_CHANNELS_DIR", str(tmp_path))
+
+    assert sweep.main(argv) == 0
+
+    assert len(on_disk) == 9
+    tables = on_disk[2]  # the third floor starts
+    assert [row["floor"] for row in tables] == ["a", "b"]
+    key = "root|night|weekday|winter"
+    assert [row["candidate_table"][key]["evidence_count"] for row in tables] == [40, 20]
+    entries = on_disk[7][3:]  # the third floor's entry of the report starts
+    assert [(row["floor"], row["n_valid_plays"]) for row in entries] == [("a", 40), ("b", 20)]
+    # Together a floor's two rows are its entry in the report, which lands in the run folder too.
+    report = json.loads((tmp_path / "sweep_report.json").read_text(encoding="utf-8"))
+    assert {"floor": "a", **report["floors"]["a"]} == {**tables[0], **entries[0]}
+
+
+def test_outside_exp_run_out_is_required_and_the_rows_go_beside_it(
+    monkeypatch, tmp_path, capsys, small_sweep
+):
+    import sweep_validity_floor as sweep
+
+    argv, _on_disk = small_sweep
+    monkeypatch.delenv("EXP_CHANNELS_DIR", raising=False)
+
+    with pytest.raises(SystemExit):
+        sweep.main(argv)
+    assert "the following arguments are required: --out" in capsys.readouterr().err
+
+    out = tmp_path / "reports" / "sweep.json"
+    assert sweep.main([*argv, "--out", str(out)]) == 0
+    assert set(json.loads(out.read_text(encoding="utf-8"))["floors"]) == {"a", "b", "c"}
+    rows = (out.parent / "sweep_floors.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(row)["floor"] for row in rows] == ["a", "b", "c", "a", "b", "c"]
