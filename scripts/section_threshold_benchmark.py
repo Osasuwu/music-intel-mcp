@@ -12,6 +12,9 @@ tracks themselves are only on the owner's PC (``section_threshold_pass.py``).
     python scripts/section_threshold_benchmark.py compare --set check
     python scripts/section_threshold_benchmark.py readings  # exploratory, added later
 
+Under ``exp run`` each replicate of ``compare`` is a row of the channel ``rows``, written
+when it is done (#315).
+
 Written down before ``compare`` was run
 ---------------------------------------
 Candidates (R = median 10-NN radius, D = median distance between two random
@@ -59,6 +62,7 @@ from itertools import combinations
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
+import exp_rows  # noqa: E402
 import numpy as np  # noqa: E402
 from scipy.stats import norm  # noqa: E402
 
@@ -396,8 +400,8 @@ def _replicate(seed: tuple[int, int]) -> dict[str, dict[str, tuple[float, float]
 
 def compare(which: str, replicates: int, workers: int) -> None:
     seeds = [(SEEDS[which], i) for i in range(replicates)]
-    with ProcessPoolExecutor(workers) as pool:
-        runs = list(pool.map(_replicate, seeds))
+    with exp_rows.open_rows("rows") as emit, ProcessPoolExecutor(workers) as pool:
+        runs = list(exp_rows.map_rows(pool, _replicate, seeds, emit))
     print(f"set {which}: {replicates} samples of 1,284 synthetic tracks, percent (min-max count)")
     names = list(runs[0])
     print(f"{'':34}" + "".join(f"{n:>24}" for n in names))

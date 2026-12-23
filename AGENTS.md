@@ -78,6 +78,16 @@ PYTHONPATH=src python -c "from dotenv import load_dotenv, find_dotenv; load_dote
 
 If none of these settles it, ask the user for the path.
 
+## Experiments
+
+Every experiment, on personal or synthetic data, runs through `exp run` of the owner's experiment layer (the `experiment` skill of his jarvis-private plugin), with this repo's settings in `experiments/exp.toml`. Its record, index, key registry, approvals and raw channels stay in the checkout's git-ignored `data/experiments/`, wherever the data root itself is.
+
+- **Run it from the main checkout.** A worktree has its own `data/`, which goes with the worktree when it is removed.
+- **A harness writes each result when it has it**, as a flushed row through `scripts/exp_rows.py`: `open_rows` for a loop, `map_rows` for a process pool. A result held until the end is lost when the run is killed.
+- **`--input` names the files the harness reads, never the data root folder**: the root holds a token file.
+- **Nothing from the record of a run on personal data goes into an issue or a PR beyond aggregates.** This repo is public.
+- Experiments on public metadata, whose summary belongs in git, wait for #348.
+
 ## Key files
 
 | What | Where |

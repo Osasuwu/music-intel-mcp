@@ -32,7 +32,10 @@ Usage::
     python scripts/benchmark_onnx_engine.py --n-clips 50 --out .scratch/onnx_bench_report.json
 
 The report is written to a local, never-committed path; only the summary
-(printed to stdout and pasted into the issue) is meant to be shared.
+(printed to stdout and pasted into the issue) is meant to be shared. The model
+provenance and then each clip's timing also go to ``clips.jsonl`` beside it as
+the run goes, so a killed run keeps them (#315). Under ``exp run`` both files go
+to the run folder and ``--out`` may be left out.
 """
 
 from __future__ import annotations
@@ -47,6 +50,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+import exp_rows
 
 from music_intel_mcp.inference import PEAK_RSS_CEILING_MB, low_memory_onnx_session_options
 
@@ -365,7 +370,9 @@ def build_report(
 # --------------------------------------------------------------------------- #
 
 
-def run_benchmark(n_clips: int, cache_dir: Path, seed: int = 0) -> BenchmarkReport:
+def run_benchmark(
+    n_clips: int, cache_dir: Path, seed: int = 0, emit: exp_rows.Emit = exp_rows.discard
+) -> BenchmarkReport:
     embedding_path, embedding_sha256 = ensure_model(MODELS["embedding"], cache_dir)
     classifier_path, classifier_sha256 = ensure_model(MODELS["classifier_head"], cache_dir)
     embedding_session, classifier_session = build_sessions(embedding_path, classifier_path)
@@ -377,6 +384,7 @@ def run_benchmark(n_clips: int, cache_dir: Path, seed: int = 0) -> BenchmarkRepo
             ("classifier_head", MODELS["classifier_head"], classifier_sha256),
         )
     }
+    emit({"models": models})
 
     durations = sample_clip_durations(n_clips, seed=seed)
     clips: list[ClipResult] = []
@@ -388,12 +396,21 @@ def run_benchmark(n_clips: int, cache_dir: Path, seed: int = 0) -> BenchmarkRepo
             run_chain(embedding_session, classifier_session, patches)
             latency_s = time.perf_counter() - start
             clips.append(ClipResult(duration_s=duration_s, latency_s=latency_s))
+            emit(
+                {
+                    "index": i,
+                    "duration_s": duration_s,
+                    "latency_s": latency_s,
+                    "peak_rss_mb": sampler.peak_mb,  # of the run so far
+                }
+            )
         peak_rss_mb = sampler.peak_mb
 
     return build_report(clips, peak_rss_mb, models)
 
 
 def main(argv: list[str] | None = None) -> int:
+    channels = exp_rows.channels_dir()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--n-clips", type=int, default=50, help="number of synthetic clips (AC1: >=50)"
@@ -403,7 +420,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--seed", type=int, default=0, help="deterministic synthetic-clip seed")
     parser.add_argument(
-        "--out", required=True, help="output report path (local file, never committed)"
+        "--out",
+        required=channels is None,
+        help="output report path (local file, never committed); under `exp run` it defaults to "
+        "benchmark_report.json in the run folder",
     )
     args = parser.parse_args(argv)
 
@@ -411,9 +431,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"AC1 requires >=50 clips; got --n-clips={args.n_clips}")
         return 1
 
-    report = run_benchmark(args.n_clips, Path(args.cache_dir), seed=args.seed)
+    out_path = Path(args.out) if args.out is not None else channels / "benchmark_report.json"
+    with exp_rows.open_rows("clips", beside=out_path.parent) as emit:
+        report = run_benchmark(args.n_clips, Path(args.cache_dir), seed=args.seed, emit=emit)
 
-    out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
 

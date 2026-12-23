@@ -1,0 +1,33 @@
+# Settings of the experiment layer (`exp run`, in the owner's jarvis-private plugin) for this repo
+# (#315). Everything a run writes (record, index, key registry, approvals, raw channels) stays in
+# the checkout's git-ignored `data/experiments/`: the runs read a personal listening history, and
+# this repo is public (AGENTS.md § Experiments). With summary_in_git = false the wrapper refuses a
+# run, before writing anything, when runs_dir or index_dir is not git-ignored.
+# This is the repo's only scheme, so synthetic benchmarks run under it too. Experiments on public
+# metadata, whose summary belongs in git, wait for #348.
+runs_dir = "data/experiments/runs"
+index_dir = "data/experiments/index"
+
+[manifest]
+context = ["code_version", "config", "inputs", "environment", "model", "material"]
+
+[manifest.channels.stdout]
+unit = "text lines"
+time_base = "none"
+
+[manifest.channels.stderr]
+unit = "text lines"
+time_base = "none"
+
+# An approval names what was approved, so it stays local like the runs.
+[limits]
+approvals_dir = "data/experiments/approvals"
+
+[storage]
+summary_in_git = false
+
+# Bytes per channel.
+[storage.budget]
+smoke = 10_485_760
+exploratory = 104_857_600
+confirmatory = 1_073_741_824
