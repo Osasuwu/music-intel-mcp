@@ -465,7 +465,7 @@ def test_has_audio_analysis_consults_pool_first_across_participants(tmp_path):
 
 
 # #161 AC4: pool writes keep first-write-wins semantics -- same guarantee as
-# root writes (#126 AC2), now shared via UserStore._atomic_write.
+# root writes (#126 AC2), now shared via UserStore._write_record.
 def test_write_audio_analysis_pool_first_write_wins_on_duplicate_track_id(tmp_path):
     store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
     first_path = store.write_audio_analysis(
