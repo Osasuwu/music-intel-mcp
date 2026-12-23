@@ -9,6 +9,8 @@ from datetime import UTC, datetime
 import pytest
 
 from music_intel_mcp.analyzer import analyze
+from music_intel_mcp.models import TrackRef
+from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import UserStore, resolve_pool_root
 
 
@@ -409,6 +411,65 @@ def test_migrate_audio_analysis_keys_reports_conflicts_without_overwriting(tmp_p
     assert json.loads(new_path.read_text(encoding="utf-8"))["tags"] == {"new": 1.0}
 
 
+def test_migrate_audio_analysis_keys_leaves_every_canonical_key_alone(tmp_path):
+    """A ``youtube:`` record used to be taken for a bare key and re-keyed to
+    ``name:`` from its provenance, which lost the YouTube id (#340 review)."""
+    from music_intel_mcp.store import migrate_audio_analysis_keys
+
+    store = UserStore(root=tmp_path)
+    refs = [
+        TrackRef(name="Song", artist="Artist", **{field: "x1"})
+        for field in ("mbid", "isrc", "spotify_id", "youtube_id")
+    ]
+    keys = sorted(canonical_track_id(r) for r in [*refs, TrackRef(name="Song", artist="Artist")])
+    for key in keys:
+        store.write_audio_analysis(
+            track_id=key,
+            embedding=[0.1],
+            tags={},
+            provenance={"raw_title": "Song", "raw_artist": "Artist"},
+        )
+
+    report = migrate_audio_analysis_keys(store)
+
+    assert (report.migrated, report.conflicts) == ([], [])
+    assert [r.track_id for r in store.list_audio_analyses()] == keys
+
+
+def test_migrate_audio_analysis_keys_sees_a_prefixed_record_under_its_old_name(tmp_path):
+    """The file names are migrated after the keys, so on a real store the
+    prefixed record still has its pre-#340 name when the bare one is looked at."""
+    from music_intel_mcp.store import migrate_audio_analysis_keys
+
+    store = UserStore(root=tmp_path)
+    bare = "USRC17607839"
+    old = store.write_audio_analysis(track_id=bare, embedding=[0.1], tags={})
+    prefixed = store.audio_analysis_dir / f"isrc_{bare}.json"
+    prefixed.write_text(
+        json.dumps({"track_id": f"isrc:{bare}", "embedding": [0.9]}), encoding="utf-8"
+    )
+
+    report = migrate_audio_analysis_keys(store)
+
+    assert report.conflicts == [(bare, f"isrc:{bare}")]
+    assert sorted(store.audio_analysis_dir.iterdir()) == sorted([old, prefixed])
+
+
+def test_migrate_audio_analysis_keys_never_overwrites_another_tracks_file(tmp_path):
+    from music_intel_mcp.store import migrate_audio_analysis_keys
+
+    store = UserStore(root=tmp_path)
+    bare = "USRC17607839"
+    store.write_audio_analysis(track_id=bare, embedding=[0.1], tags={})
+    taken = store.audio_analysis_path(f"isrc:{bare}")
+    taken.write_text(json.dumps({"track_id": "isrc:other", "embedding": [0.9]}), encoding="utf-8")
+
+    report = migrate_audio_analysis_keys(store)
+
+    assert report.conflicts == [(bare, f"isrc:{bare}")]
+    assert json.loads(taken.read_text(encoding="utf-8"))["track_id"] == "isrc:other"
+
+
 def test_migrate_audio_analysis_keys_missing_dir_returns_empty_report(tmp_path):
     from music_intel_mcp.store import migrate_audio_analysis_keys
 
@@ -447,7 +508,7 @@ def test_write_audio_analysis_with_pool_never_touches_participant_root(tmp_path)
     store.write_audio_analysis(track_id="mbid-1", embedding=[0.1], tags={})
 
     assert store.has_audio_analysis("mbid-1") is True
-    assert (pool_root / "audio_analysis" / "mbid-1.json").exists()
+    assert [p.name[:7] for p in (pool_root / "audio_analysis").iterdir()] == ["mbid-1."]
     assert not (participant_root / "audio_analysis").exists()
 
 
@@ -465,7 +526,7 @@ def test_has_audio_analysis_consults_pool_first_across_participants(tmp_path):
 
 
 # #161 AC4: pool writes keep first-write-wins semantics -- same guarantee as
-# root writes (#126 AC2), now shared via UserStore._atomic_write.
+# root writes (#126 AC2), now shared via UserStore._write_record.
 def test_write_audio_analysis_pool_first_write_wins_on_duplicate_track_id(tmp_path):
     store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
     first_path = store.write_audio_analysis(
@@ -517,8 +578,11 @@ def test_write_fingerprint_sanitizes_track_id(tmp_path):
 
     # Exact sanitized path: ":" and "/" both collapse to "_" and the file stays
     # a direct child of fingerprints/ (a bare `"/" not in path.name` holds for
-    # any Path and would pass with the sanitizer removed).
-    assert path == tmp_path / "fingerprints" / "mbid_abc_def.json"
+    # any Path and would pass with the sanitizer removed). The rest is the
+    # start of the key's SHA-256 (#340), a literal because stored files are found
+    # by it: another hash or length would orphan every one of them.
+    name = "mbid_abc_def.ed515ee09dd71770794442e2f3b5ae21.json"
+    assert path == tmp_path / "fingerprints" / name
     assert path.exists()
 
 
@@ -527,6 +591,15 @@ def test_read_fingerprint_round_trips(tmp_path):
     store.write_fingerprint(track_id="mbid-1", fingerprint=[1, 2, 3], duration_s=12.0)
 
     assert store.read_fingerprint("mbid-1") == [1, 2, 3]
+
+
+def test_read_fingerprint_takes_the_pools_before_the_roots(tmp_path):
+    root_only = UserStore(root=tmp_path / "root")
+    pooled = UserStore(root=tmp_path / "root", pool_root=tmp_path / "pool")
+    root_only.write_fingerprint(track_id="mbid-1", fingerprint=[1], duration_s=1.0)
+    pooled.write_fingerprint(track_id="mbid-1", fingerprint=[2], duration_s=1.0)
+
+    assert pooled.read_fingerprint("mbid-1") == [2]
 
 
 def test_read_fingerprint_missing_returns_none(tmp_path):
@@ -553,7 +626,7 @@ def test_write_fingerprint_with_pool_never_touches_participant_root(tmp_path):
 
     store.write_fingerprint(track_id="mbid-1", fingerprint=[1, 2], duration_s=5.0)
 
-    assert (pool_root / "fingerprints" / "mbid-1.json").exists()
+    assert [p.name[:7] for p in (pool_root / "fingerprints").iterdir()] == ["mbid-1."]
     assert not (participant_root / "fingerprints").exists()
 
 
