@@ -1658,16 +1658,19 @@ def _cmd_migrate_audio_analysis_keys(args: argparse.Namespace) -> int:
                 "(no MBID/ISRC/Spotify format match and no usable provenance, left untouched)"
             )
         else:
-            print(f"  conflict: {old_id} -> {new_id} (target already exists, left untouched)")
+            print(f"  conflict: {old_id} -> {new_id} (target already exists, key left as it is)")
 
     names = migrate_record_filenames(store)
     print(f"renamed {names.renamed} files")
     for path in names.conflicts:
         print(f"  not renamed: {path} (its track already has a file under the new name)")
+    for path in names.unreadable:
+        print(f"  not renamed: {path} (it names no track: damaged, or cut off while written)")
     print(
-        f"{names.collision_skips} captures skipped because another track's file had the same "
-        f"name (#340); {names.tracks_without_analysis} tracks still have no analysis and are "
-        "picked up on their next play"
+        f"at least {names.collision_skips} captures skipped because another track's file had the "
+        f"same name (#340; the journal has skips only since #326); "
+        f"{names.tracks_without_analysis} of their tracks still have no analysis and are picked "
+        "up on their next play"
     )
     if names.unreadable_journal_lines:
         print(f"  {names.unreadable_journal_lines} journal lines could not be read")

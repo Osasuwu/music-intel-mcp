@@ -55,7 +55,9 @@ FingerprintFn = Callable[[np.ndarray, int], tuple[str, float]]
 RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
 
 ALREADY_ANALYSED = "already analysed"
-"""The journal reason of a capture skipped because its track has an analysis."""
+ANALYSED = "analysed"
+"""The journal reasons of an accepted capture: skipped because its track has an
+analysis, or analysed by this capture."""
 
 LiveCaptureOutcome = Literal["ok", "skipped", "silent", "short", "unavailable"]
 
@@ -414,7 +416,7 @@ def run_live_capture_spike(
         journal_path,
         track_id=track_id,
         outcome="accepted",
-        reason="analysed",
+        reason=ANALYSED,
         raw_title=now_playing.title,
         raw_artist=now_playing.artist,
         identity=identity,

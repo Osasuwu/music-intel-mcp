@@ -793,6 +793,18 @@ def test_repeat_history_capture_is_skipped_not_reanalysed(tmp_path) -> None:
     assert [e["outcome"] for e in _journal(store)] == ["accepted", "accepted"]
 
 
+def test_a_skipped_capture_points_at_the_file_that_made_it_a_skip(tmp_path) -> None:
+    """The record can sit in the pool, and under its pre-#340 name."""
+    store = UserStore(root=tmp_path / "root", pool_root=tmp_path / "pool")
+    stored = store.pool_audio_analysis_dir / "name_.json"
+    stored.parent.mkdir(parents=True)
+    stored.write_text(json.dumps({"track_id": "name:группа крови\x1fкино"}), encoding="utf-8")
+
+    result = _capture(store, LiveIdentityResolver(), title="Группа крови", artist="Кино")
+
+    assert (result.outcome, result.analysis_path) == ("skipped", stored)
+
+
 def test_two_tracks_named_in_cyrillic_are_both_analysed(tmp_path) -> None:
     """#340, the issue's repro: both keys used to become ``name_.json``, so the
     second capture was journaled "already analysed" and dropped."""

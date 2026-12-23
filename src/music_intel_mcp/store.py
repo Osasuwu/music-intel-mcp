@@ -200,12 +200,12 @@ def legacy_record_filename(track_id: str) -> str:
     return f"{_UNSAFE_FILENAME.sub('_', track_id)}.json"
 
 
-def _stored_track_id(path: Path) -> str | None:
+def stored_track_id(path: Path) -> str | None:
     """The key a record file names inside; ``None`` when the file cannot be
     parsed, which is how another process's half-written record looks."""
     try:
         return json.loads(path.read_text(encoding="utf-8"))["track_id"]
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, KeyError):
         return None
 
 
@@ -218,12 +218,12 @@ def find_record(directory: Path | None, track_id: str) -> Path | None:
     if directory is None:
         return None
     path = directory / record_filename(track_id)
-    if path.exists() and _stored_track_id(path) in (track_id, None):
+    if path.exists() and stored_track_id(path) in (track_id, None):
         return path
     legacy = directory / legacy_record_filename(track_id)
     # os.path.exists: a long key's old name can pass the file system's limit,
     # which Path.exists raises on before Python 3.12.
-    if os.path.exists(legacy) and _stored_track_id(legacy) == track_id:
+    if os.path.exists(legacy) and stored_track_id(legacy) == track_id:
         return legacy
     return None
 
@@ -235,7 +235,7 @@ def find_record(directory: Path | None, track_id: str) -> Path | None:
 # classifies it back by format (lengths/alphabets don't overlap between the
 # three id kinds) and falls back to rebuilding the ``name:`` form from the
 # provenance sidecar's raw title/artist when nothing matches.
-_CANONICAL_PREFIXES = ("mbid:", "isrc:", "spotify:", "name:")
+_CANONICAL_PREFIXES = ("mbid:", "isrc:", "spotify:", "youtube:", "name:")
 _MBID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -283,8 +283,10 @@ def migrate_audio_analysis_keys(store: UserStore) -> KeyMigrationReport:
         return KeyMigrationReport(migrated=migrated, conflicts=conflicts)
 
     for path in sorted(store.audio_analysis_dir.glob("*.json")):
+        old_id = stored_track_id(path)
+        if old_id is None:
+            continue  # damaged; migrate_record_filenames reports it
         payload = json.loads(path.read_text(encoding="utf-8"))
-        old_id = payload["track_id"]
         if old_id.startswith(_CANONICAL_PREFIXES):
             continue
         new_id = _infer_canonical_key(old_id, payload.get("provenance"))
