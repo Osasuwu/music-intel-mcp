@@ -21,7 +21,11 @@ Usage::
 
 The report is written to a **local file under the data dir and never
 committed** (history-never-leaves-the-machine invariant) — only a summary
-table is meant to be posted as a GitHub comment on issue #98 (AC8).
+table is meant to be posted as a GitHub comment on issue #98 (AC8). Each floor's
+results also go to ``sweep_floors.jsonl`` beside it as they are found, two rows a
+floor (its candidate table, then the rest of its entry), so a killed run keeps
+them (#315). Under ``exp run`` both files go to the run folder and ``--out`` may
+be left out.
 """
 
 from __future__ import annotations
@@ -33,6 +37,8 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+import exp_rows
 
 from music_intel_mcp.analyzer import (
     _dataset_ctx,
@@ -210,6 +216,11 @@ def _floor_candidate_table(
     return table
 
 
+def _named_table(table: Mapping[CandidateKey, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """The candidate table with the string keys of the report."""
+    return {f"{rid}|{'|'.join(bucket)}": v for (rid, bucket), v in table.items()}
+
+
 def _agreement_rate(
     table_a: dict[CandidateKey, dict[str, Any]], table_b: dict[CandidateKey, dict[str, Any]]
 ) -> tuple[float, int]:
@@ -299,6 +310,7 @@ def _run_floors(
     unfiltered: Mapping[str, list[datetime]],
     ctx: DatasetContext,
     params: MethodParams,
+    emit: exp_rows.Emit = exp_rows.discard,
 ) -> dict[str, dict[str, Any]]:
     calendar = params.temporal.temporal_calendar
     results: dict[str, dict[str, Any]] = {}
@@ -329,6 +341,7 @@ def _run_floors(
                 members, filtered, result, params.temporal.event_count_floor, calendar
             ),
         }
+        emit({"floor": label, "candidate_table": _named_table(results[label]["table"])})
     return results
 
 
@@ -386,6 +399,7 @@ def build_report(
     resolved_cache: dict[str, TrackRef],
     ctx: DatasetContext,
     params: MethodParams,
+    emit: exp_rows.Emit = exp_rows.discard,
 ) -> dict[str, Any]:
     raw_hour_hist = _hour_histogram([local for _cid, local, _ctx, _src in rows])
 
@@ -441,14 +455,14 @@ def build_report(
             "day_part_hour_histogram": hour_hist,
             "evening_peak_survives": _evening_peak_survives(hour_hist),
             "history_midpoint": _history_midpoint_of(filtered),
-            "candidate_table": {
-                f"{rid}|{'|'.join(bucket)}": v for (rid, bucket), v in payload["table"].items()
-            },
+            "candidate_table": _named_table(payload["table"]),
             "split_half_test_retest": {
                 "agreement_rate": agreement,
                 "n_candidates_compared": n_candidates,
             },
         }
+        rest = {k: v for k, v in floors[label].items() if k != "candidate_table"}
+        emit({"floor": label, **rest})
 
     return {
         "generated_at": None,  # stamped by caller (Date.now unavailable in some contexts)
@@ -477,6 +491,7 @@ def _history_midpoint_of(track_plays: Mapping[str, list[datetime]]) -> str | Non
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    channels = exp_rows.channels_dir()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--data-dir", default=None, help="data root (default: $MUSIC_INTEL_DATA_DIR or ./data)"
@@ -489,8 +504,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--shared-store-path", default=None, help="local shared-cache JSONL")
     parser.add_argument(
         "--out",
-        required=True,
-        help="output report path (local file under the data dir — never commit this)",
+        required=channels is None,
+        help="output report path (local file under the data dir — never commit this); "
+        "under `exp run` it defaults to sweep_report.json in the run folder",
     )
     args = parser.parse_args(argv)
 
@@ -522,13 +538,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     unfiltered = _unfiltered_map(rows)
     params = MethodParams()
 
-    results = _run_floors(members, rows, unfiltered, ctx, params)
-    report = build_report(
-        events, members, rows, unfiltered, results, resolver, resolved_cache, ctx, params
-    )
+    out_path = Path(args.out) if args.out is not None else channels / "sweep_report.json"
+    with exp_rows.open_rows("sweep_floors", beside=out_path.parent) as emit:
+        results = _run_floors(members, rows, unfiltered, ctx, params, emit)
+        report = build_report(
+            events, members, rows, unfiltered, results, resolver, resolved_cache, ctx, params, emit
+        )
     report["generated_at"] = now.isoformat()
 
-    out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, default=str), encoding="utf-8")
     print(f"wrote sweep report to {out_path}")

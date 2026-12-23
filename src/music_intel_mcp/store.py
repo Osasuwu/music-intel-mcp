@@ -18,6 +18,7 @@ Personal data lives here and *only* here — never to the shared metadata store
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,13 @@ from .models import Library, ListenEvent, RootProfile
 class ConsentFormatError(Exception):
     """Raised by :meth:`UserStore.has_automated_playback_consent` when the
     on-disk consent file predates #165's grantor+timestamp+scope schema."""
+
+
+class RecordFileMismatchError(Exception):
+    """The file a track's record would be written to holds another track (#340).
+
+    Its name carries the key's hash, so this is a hand-moved or damaged store,
+    never a race; dropping the write as a lost race would lose the track."""
 
 
 @dataclass(frozen=True)
@@ -172,6 +180,53 @@ _DATA_DIR_ENV = "MUSIC_INTEL_DATA_DIR"
 _POOL_DIR_ENV = "MUSIC_INTEL_POOL_DIR"
 
 _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
+_MAX_NAME_SLUG = 80
+
+
+def record_filename(track_id: str) -> str:
+    """The file name of one track's analysis or fingerprint (#340): a readable
+    part, then a hash of the whole key, which is what tells tracks apart.
+
+    The readable part alone does not: it turns every run of non-Latin characters
+    into ``_``. Percent-encoding (``encode_cache_key``) would not do either: it
+    writes a Cyrillic letter as six characters, so a long title passes the
+    255-character limit, and it keeps letter case, which Windows ignores."""
+    digest = hashlib.sha256(track_id.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return f"{_UNSAFE_FILENAME.sub('_', track_id)[:_MAX_NAME_SLUG]}.{digest}.json"
+
+
+def legacy_record_filename(track_id: str) -> str:
+    """The name the same file had before #340. Different keys can share it."""
+    return f"{_UNSAFE_FILENAME.sub('_', track_id)}.json"
+
+
+def stored_track_id(path: Path) -> str | None:
+    """The key a record file names inside; ``None`` when the file cannot be
+    parsed, which is how another process's half-written record looks."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))["track_id"]
+    except (json.JSONDecodeError, KeyError):
+        return None
+
+
+def find_record(directory: Path | None, track_id: str) -> Path | None:
+    """The file in ``directory`` that holds ``track_id``'s record, or ``None``.
+
+    A file answers only for the track it names inside (#340). The old name is
+    looked at too, so a store that ``migrate-audio-analysis-keys`` has not been
+    run on does not read as empty and get captured all over again."""
+    if directory is None:
+        return None
+    path = directory / record_filename(track_id)
+    if path.exists() and stored_track_id(path) in (track_id, None):
+        return path
+    legacy = directory / legacy_record_filename(track_id)
+    # os.path.exists: a long key's old name can pass the file system's limit,
+    # which Path.exists raises on before Python 3.12.
+    if os.path.exists(legacy) and stored_track_id(legacy) == track_id:
+        return legacy
+    return None
+
 
 # #158 AC4: pre-#158 audio-analysis files carry a *bare* key -- whichever of
 # mbid/isrc/spotify_id/name_key the live waterfall picked first, written
@@ -180,7 +235,7 @@ _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 # classifies it back by format (lengths/alphabets don't overlap between the
 # three id kinds) and falls back to rebuilding the ``name:`` form from the
 # provenance sidecar's raw title/artist when nothing matches.
-_CANONICAL_PREFIXES = ("mbid:", "isrc:", "spotify:", "name:")
+_CANONICAL_PREFIXES = ("mbid:", "isrc:", "spotify:", "youtube:", "name:")
 _MBID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
@@ -228,8 +283,10 @@ def migrate_audio_analysis_keys(store: UserStore) -> KeyMigrationReport:
         return KeyMigrationReport(migrated=migrated, conflicts=conflicts)
 
     for path in sorted(store.audio_analysis_dir.glob("*.json")):
+        old_id = stored_track_id(path)
+        if old_id is None:
+            continue  # damaged; migrate_record_filenames reports it
         payload = json.loads(path.read_text(encoding="utf-8"))
-        old_id = payload["track_id"]
         if old_id.startswith(_CANONICAL_PREFIXES):
             continue
         new_id = _infer_canonical_key(old_id, payload.get("provenance"))
@@ -237,13 +294,12 @@ def migrate_audio_analysis_keys(store: UserStore) -> KeyMigrationReport:
             conflicts.append((old_id, "<unclassifiable>"))
             continue
         new_path = store.audio_analysis_path(new_id)
-        if new_path.exists() and new_path != path:
+        if new_path.exists() or find_record(store.audio_analysis_dir, new_id) is not None:
             conflicts.append((old_id, new_id))
             continue
         payload["track_id"] = new_id
         new_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        if new_path != path:
-            path.unlink()
+        path.unlink()
         migrated.append((old_id, new_id))
 
     return KeyMigrationReport(migrated=migrated, conflicts=conflicts)
@@ -455,7 +511,9 @@ class UserStore:
         return self.root / "audio_analysis"
 
     def audio_analysis_path(self, track_id: str) -> Path:
-        return self.audio_analysis_dir / f"{self._safe_name(track_id)}.json"
+        """Where a new analysis of this track goes. To read one, use
+        :meth:`find_audio_analysis`: a stored record can sit elsewhere."""
+        return self.audio_analysis_dir / record_filename(track_id)
 
     # --- node-level anonymous pool (#161) ---------------------------------- #
     #
@@ -473,10 +531,16 @@ class UserStore:
 
     def pool_audio_analysis_path(self, track_id: str) -> Path | None:
         pool_dir = self.pool_audio_analysis_dir
-        return pool_dir / f"{self._safe_name(track_id)}.json" if pool_dir is not None else None
+        return pool_dir / record_filename(track_id) if pool_dir is not None else None
 
     def has_audio_analysis(self, track_id: str) -> bool:
-        """#126 AC1/AC4: dedup check the live pipeline runs via the identity
+        """Whether this track counts as analysed; see :meth:`find_audio_analysis`."""
+        return self.find_audio_analysis(track_id) is not None
+
+    def find_audio_analysis(self, track_id: str) -> Path | None:
+        """The stored analysis this track counts as analysed by, or ``None``.
+
+        #126 AC1/AC4: dedup check the live pipeline runs via the identity
         waterfall's resolved ``track_id`` before paying for inference.
 
         #161 AC2: when a pool is configured, the pool is consulted first --
@@ -495,12 +559,11 @@ class UserStore:
         key that replay may never have analysed; checking only the winner
         would re-capture and re-infer that track on every play."""
         for key in dict.fromkeys((track_id, self.resolve_track_key(track_id))):
-            pool_path = self.pool_audio_analysis_path(key)
-            if pool_path is not None and pool_path.exists():
-                return True
-            if self.audio_analysis_path(key).exists():
-                return True
-        return False
+            for directory in (self.pool_audio_analysis_dir, self.audio_analysis_dir):
+                path = find_record(directory, key)
+                if path is not None:
+                    return path
+        return None
 
     def write_audio_analysis(
         self,
@@ -565,7 +628,7 @@ class UserStore:
             )
             if window is not None:
                 payload.update(window.as_fields())
-            return self._atomic_write(pool_path, payload)
+            return self._write_record(pool_path, payload)
 
         self.audio_analysis_dir.mkdir(parents=True, exist_ok=True)
         path = self.audio_analysis_path(track_id)
@@ -583,7 +646,7 @@ class UserStore:
             payload["capture_route"] = capture_route
         if window is not None:
             payload.update(window.as_fields())
-        return self._atomic_write(path, payload)
+        return self._write_record(path, payload)
 
     @staticmethod
     def _audio_analysis_payload(
@@ -605,13 +668,25 @@ class UserStore:
         }
 
     @staticmethod
-    def _atomic_write(path: Path, payload: dict[str, Any]) -> Path:
+    def _write_record(path: Path, payload: dict[str, Any]) -> Path:
         """First-write-wins: claim ``path`` atomically via ``O_CREAT |
         O_EXCL``; a losing writer's payload is discarded, winner's path
-        returned either way (#126 AC2, shared by root and pool writes)."""
+        returned either way (#126 AC2, shared by root and pool writes).
+
+        #340: a record of the same track under its old name is a first write
+        too. A file that holds another track is not, and raises
+        :class:`RecordFileMismatchError` instead of dropping the payload."""
+        track_id = payload["track_id"]
+        existing = find_record(path.parent, track_id)
+        if existing is not None:
+            return existing
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
+            if find_record(path.parent, track_id) is None:
+                raise RecordFileMismatchError(
+                    f"{path} holds another track than {track_id!r} -- its record was not written"
+                ) from None
             return path
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(json.dumps(payload, indent=2))
@@ -684,7 +759,7 @@ class UserStore:
         return self.root / "fingerprints"
 
     def fingerprint_path(self, track_id: str) -> Path:
-        return self.fingerprints_dir / f"{self._safe_name(track_id)}.json"
+        return self.fingerprints_dir / record_filename(track_id)
 
     @property
     def pool_fingerprints_dir(self) -> Path | None:
@@ -692,14 +767,14 @@ class UserStore:
 
     def pool_fingerprint_path(self, track_id: str) -> Path | None:
         pool_dir = self.pool_fingerprints_dir
-        return pool_dir / f"{self._safe_name(track_id)}.json" if pool_dir is not None else None
+        return pool_dir / record_filename(track_id) if pool_dir is not None else None
 
     def write_fingerprint(
         self, *, track_id: str, fingerprint: list[int], duration_s: float
     ) -> Path:
         """Write one raw chromaprint array sidecar. Mirrors
         ``write_audio_analysis``'s pool-exclusive-write-when-configured and
-        first-write-wins (``_atomic_write``) semantics."""
+        first-write-wins (``_write_record``) semantics."""
         payload = {
             "track_id": track_id,
             "fingerprint": [int(x) for x in fingerprint],
@@ -708,10 +783,10 @@ class UserStore:
         pool_path = self.pool_fingerprint_path(track_id)
         if pool_path is not None:
             pool_path.parent.mkdir(parents=True, exist_ok=True)
-            return self._atomic_write(pool_path, payload)
+            return self._write_record(pool_path, payload)
 
         self.fingerprints_dir.mkdir(parents=True, exist_ok=True)
-        return self._atomic_write(self.fingerprint_path(track_id), payload)
+        return self._write_record(self.fingerprint_path(track_id), payload)
 
     # --- #140 AC4/AC5: near-dup aliases ------------------------------------ #
 
@@ -752,15 +827,13 @@ class UserStore:
         return True
 
     def read_fingerprint(self, track_id: str) -> list[int] | None:
-        """Pool-first-then-root read, mirroring ``has_audio_analysis``.
+        """Pool-first-then-root read, mirroring ``find_audio_analysis``.
         Missing sidecar -> ``None`` (honest-empty: fingerprinting is
         best-effort and may have been skipped, e.g. ``fpcalc`` unavailable)."""
-        pool_path = self.pool_fingerprint_path(track_id)
-        if pool_path is not None and pool_path.exists():
-            return json.loads(pool_path.read_text(encoding="utf-8"))["fingerprint"]
-        path = self.fingerprint_path(track_id)
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))["fingerprint"]
+        for directory in (self.pool_fingerprints_dir, self.fingerprints_dir):
+            path = find_record(directory, track_id)
+            if path is not None:
+                return json.loads(path.read_text(encoding="utf-8"))["fingerprint"]
         return None
 
     # --- automated playback consent (#128 AC1/AC3) ------------------------ #

@@ -54,6 +54,11 @@ from .store import CaptureWindow, UserStore, load_aliases
 FingerprintFn = Callable[[np.ndarray, int], tuple[str, float]]
 RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
 
+ALREADY_ANALYSED = "already analysed"
+ANALYSED = "analysed"
+"""The journal reasons of an accepted capture: skipped because its track has an
+analysis, or analysed by this capture."""
+
 LiveCaptureOutcome = Literal["ok", "skipped", "silent", "short", "unavailable"]
 
 # #170 AC6: tier for an alias emitted when the participant's own youtube-
@@ -350,12 +355,13 @@ def run_live_capture_spike(
 
     # #126 AC1/AC4: dedup purely off the identity waterfall + local store — an
     # already-analyzed track is skipped, no re-inference (the expensive step).
-    if store.has_audio_analysis(track_id):
+    stored_analysis = store.find_audio_analysis(track_id)
+    if stored_analysis is not None:
         _journal_live_capture(
             journal_path,
             track_id=track_id,
             outcome="accepted",
-            reason="already analysed",
+            reason=ALREADY_ANALYSED,
             raw_title=now_playing.title,
             raw_artist=now_playing.artist,
             identity=identity,
@@ -364,7 +370,7 @@ def run_live_capture_spike(
         return LiveCaptureResult(
             identity=identity,
             inference=None,
-            analysis_path=store.audio_analysis_path(track_id),
+            analysis_path=stored_analysis,
             skipped=True,
             outcome="skipped",
         )
@@ -410,7 +416,7 @@ def run_live_capture_spike(
         journal_path,
         track_id=track_id,
         outcome="accepted",
-        reason="analysed",
+        reason=ANALYSED,
         raw_title=now_playing.title,
         raw_artist=now_playing.artist,
         identity=identity,

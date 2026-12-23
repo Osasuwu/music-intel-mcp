@@ -24,6 +24,9 @@ Added after the pre-registered run, exploratory (section gap only):
     python scripts/section_index_benchmark.py counts --replicates 20 --seed 101
     python scripts/section_index_benchmark.py sensitivity
     python scripts/section_index_benchmark.py blocks  # main's statistic, longer blocks
+
+Under ``exp run`` each grid entry of a pool run is a row of the channel ``rows``, written
+when it is done (#315).
 """
 
 from __future__ import annotations
@@ -31,12 +34,15 @@ from __future__ import annotations
 import argparse
 import math
 import os
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ProcessPoolExecutor
 from functools import cache
+from typing import Any
 
 for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
     os.environ.setdefault(_var, "1")
 
+import exp_rows  # noqa: E402
 import numpy as np  # noqa: E402
 from scipy.stats import norm  # noqa: E402
 
@@ -325,6 +331,12 @@ def section_gap(blocks: np.ndarray, phi: float, radius: float = RADIUS) -> tuple
 # --------------------------------------------------------------------------
 
 
+def _pool_rows(fn: Callable[[Any], Any], grid: Iterable[Any]) -> Iterator[Any]:
+    """Results in grid order, each one a row of the run as soon as it is there."""
+    with exp_rows.open_rows("rows") as emit, ProcessPoolExecutor() as pool:
+        yield from exp_rows.map_rows(pool, fn, grid, emit)
+
+
 def wilson(hits: float, n: int) -> str:
     if n == 0:
         return "n/a"
@@ -368,8 +380,7 @@ def _pattern_cell(args: tuple[float, float, int, int]) -> list[tuple]:
 
 def run_patterns(n_tracks: int, seed: int) -> None:
     grid = [(s, r, n_tracks, seed) for s in (0.7, 1.0, 1.5) for r in (0.0, 0.5, 0.8, 0.9)]
-    with ProcessPoolExecutor() as pool:
-        rows = [row for cell in pool.map(_pattern_cell, grid) for row in cell]
+    rows = [row for cell in _pool_rows(_pattern_cell, grid) for row in cell]
     print("Share of tracks flagged, raw p <= 0.05 and each method's own gate, no BH")
     print("sigma rho   phi  pattern theta | " + " | ".join(METHODS))
     for sigma, rho, phi, pattern, theta, hits, n in rows:
@@ -445,8 +456,7 @@ def _population_run(args: tuple[float, int, int]) -> dict:
 
 def run_population(replicates: int, seed: int, m: int) -> None:
     grid = [(pv, m, seed + r) for pv in (0.0, 0.01, 0.1) for r in range(replicates)]
-    with ProcessPoolExecutor() as pool:
-        runs = list(pool.map(_population_run, grid))
+    runs = list(_pool_rows(_population_run, grid))
     print(f"{replicates} synthetic samples of {m} tracks each, BH at q = {Q}")
     for prevalence in (0.0, 0.01, 0.1):
         sel = [r for r in runs if r["prevalence"] == prevalence]
@@ -535,8 +545,7 @@ def _window_run(args: tuple[int, int]) -> dict:
 
 
 def run_windows(replicates: int, seed: int, m: int) -> None:
-    with ProcessPoolExecutor() as pool:
-        runs = list(pool.map(_window_run, [(m, seed + r) for r in range(replicates)]))
+    runs = list(_pool_rows(_window_run, [(m, seed + r) for r in range(replicates)]))
     n_split, n_gap = (sum(r["full"][i] for r in runs) for i in (0, 1))
     print(f"{replicates} samples of {m} tracks, 10 % heterogeneous. Retention: share of the")
     print(f"tracks flagged on the full track (split-point {n_split}, section gap {n_gap}) that")
@@ -566,8 +575,7 @@ def _count_run(args: tuple[float, int, int]) -> tuple[float, int, int]:
 def run_counts(replicates: int, seed: int, m: int) -> None:
     """Flagged tracks per sample: what H3's "at least k tracks" bar has to beat."""
     grid = [(pv, m, seed + r) for pv in (0.0, 0.01) for r in range(replicates)]
-    with ProcessPoolExecutor() as pool:
-        runs = list(pool.map(_count_run, grid))
+    runs = list(_pool_rows(_count_run, grid))
     print(f"Section gap, BH at q = {Q}, {replicates} samples of {m} tracks: flagged per sample")
     print("  no heterogeneous track:", sorted(f for pv, _, f in runs if pv == 0))
     some = [(h, f) for pv, h, f in runs if pv > 0]
@@ -595,11 +603,10 @@ def _sensitivity_run(args: tuple[float, float]) -> tuple[float, float, float, li
 def run_sensitivity() -> None:
     print("Section gap, sigma 1, share flagged at raw p <= 0.05, 200 tracks per cell")
     print("penalty rho  phi | flat 0, song 0.6, halves 1 | halves, ABAB, break, verse, song at 2")
-    with ProcessPoolExecutor() as pool:
-        grid = [(p, r) for p in (1.0, 2.0, 3.0, 4.0) for r in (0.5, 0.8)]
-        for penalty, rho, phi, x in pool.map(_sensitivity_run, grid):
-            a, b = (" ".join(f"{v:.2f}" for v in part) for part in (x[:3], x[3:]))
-            print(f"{penalty:5} {rho:5} {phi:.2f} | {a} | {b}")
+    grid = [(p, r) for p in (1.0, 2.0, 3.0, 4.0) for r in (0.5, 0.8)]
+    for penalty, rho, phi, x in _pool_rows(_sensitivity_run, grid):
+        a, b = (" ".join(f"{v:.2f}" for v in part) for part in (x[:3], x[3:]))
+        print(f"{penalty:5} {rho:5} {phi:.2f} | {a} | {b}")
 
 
 BLOCK_LENGTHS = (5, 10, 15)  # patches: ~10 s (main), ~20 s, ~30 s
@@ -625,10 +632,9 @@ def run_blocks() -> None:
     print("Split-point test and radius gate, sigma 1, share flagged at raw p <= 0.05, 300 tracks")
     print("rho  pattern theta | blocks of ~10 s (main), ~20 s, ~30 s")
     grid = (0.0, 0.5, 0.8, 0.9)
-    with ProcessPoolExecutor() as pool:
-        for rho, rows in zip(grid, pool.map(_block_length_cell, grid), strict=True):
-            for pattern, theta, x in rows:
-                print(f"{rho:3}  {pattern:7} {theta:3} | " + " ".join(f"{v:.2f}" for v in x))
+    for rho, rows in zip(grid, _pool_rows(_block_length_cell, grid), strict=True):
+        for pattern, theta, x in rows:
+            print(f"{rho:3}  {pattern:7} {theta:3} | " + " ".join(f"{v:.2f}" for v in x))
     for size in BLOCK_LENGTHS:
         n = int(240 / PATCH_S) // size
         need = attainable_floor(n) / Q

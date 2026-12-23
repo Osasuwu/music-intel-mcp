@@ -11,6 +11,8 @@ extra isn't installed).
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from benchmark_onnx_engine import (
     N_MELS,
@@ -208,3 +210,71 @@ def test_report_to_dict_round_trips_fields():
     assert data["models"] == {"embedding": {"url": "x"}}
     assert len(data["clips"]) == 2
     assert data["clips"][0] == {"duration_s": 120.0, "latency_s": 0.05}
+
+
+# --------------------------------------------------------------------------- #
+# rows on disk as the run goes (#315)
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture
+def faked_chain(monkeypatch, tmp_path):
+    """The real CLI and clip loop with the models, the clips and the inference faked. Returns
+    what each clip found on disk when it started."""
+    import benchmark_onnx_engine as bench
+
+    on_disk = []
+
+    def clip(duration_s, *, seed):
+        (path,) = tmp_path.rglob("clips.jsonl")
+        lines = path.read_text(encoding="utf-8").splitlines()
+        on_disk.append([json.loads(line) for line in lines])
+        return None, 16_000
+
+    monkeypatch.setattr(
+        bench, "ensure_model", lambda spec, cache_dir: (cache_dir, f"sha of {spec['name']}")
+    )
+    monkeypatch.setattr(bench, "build_sessions", lambda *paths: (None, None))
+    monkeypatch.setattr(bench, "synthetic_clip", clip)
+    monkeypatch.setattr(bench, "waveform_to_patches", lambda wave, sample_rate: None)
+    monkeypatch.setattr(bench, "run_chain", lambda *args: None)
+    return on_disk
+
+
+def test_provenance_and_each_clip_are_on_disk_before_the_next_clip(
+    monkeypatch, tmp_path, faked_chain
+):
+    import benchmark_onnx_engine as bench
+
+    monkeypatch.setenv("EXP_CHANNELS_DIR", str(tmp_path))
+
+    assert bench.main(["--n-clips", "50"]) == 0
+
+    assert len(faked_chain) == 50
+    provenance, *clips = faked_chain[2]  # the third clip starts
+    assert provenance["models"]["embedding"]["sha256"] == "sha of discogs-effnet-bsdynamic-1"
+    assert [clip["index"] for clip in clips] == [0, 1]
+    assert all(clip["peak_rss_mb"] > 0 for clip in clips)
+    report = json.loads((tmp_path / "benchmark_report.json").read_text(encoding="utf-8"))
+    assert report["models"] == provenance["models"]
+    assert report["clips"][:2] == [
+        {"duration_s": clip["duration_s"], "latency_s": clip["latency_s"]} for clip in clips
+    ]
+
+
+def test_outside_exp_run_out_is_required_and_the_clips_go_beside_it(
+    monkeypatch, tmp_path, capsys, faked_chain
+):
+    import benchmark_onnx_engine as bench
+
+    monkeypatch.delenv("EXP_CHANNELS_DIR", raising=False)
+
+    with pytest.raises(SystemExit):
+        bench.main([])
+    assert "the following arguments are required: --out" in capsys.readouterr().err
+
+    out = tmp_path / "reports" / "bench.json"
+    assert bench.main(["--n-clips", "50", "--out", str(out)]) == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["n_clips"] == 50
+    rows = (out.parent / "clips.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(rows) == 51  # the provenance and the clips
