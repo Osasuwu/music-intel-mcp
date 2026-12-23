@@ -41,7 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .ingest import dedup_events
+from .ingest import ImportSourceError, dedup_events
 from .models import ListenEvent, TrackRef
 
 SOURCE = "youtube_music"
@@ -173,7 +173,9 @@ def load_watch_history_file(
     """Convert every element of one ``watch-history.json`` array to a
     ``ListenEvent``, deduped and time-sorted. Idempotent: re-running over the
     same export yields the same list. Pass a shared ``stats`` to receive skip
-    counts."""
+    counts. No such file -> :class:`~.ingest.ImportSourceError`."""
+    if not Path(path).is_file():
+        raise ImportSourceError(f"{path} is not a file -- nothing was imported")
     stats = stats if stats is not None else YoutubeMusicStats()
     rows = json.loads(Path(path).read_text(encoding="utf-8"))
     events = [event for row in rows if (event := _row_to_event(row, stats))]

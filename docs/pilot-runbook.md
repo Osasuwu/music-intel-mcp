@@ -57,6 +57,7 @@ Run through this before a participant starts (type A) or before importing their 
   9. **Stop** with Ctrl+C, or `automated-playback-consent --data-dir <root> --revoke`, which stops the run at its next poll. Restart with `--resume` to skip tracks the replay journal already settles.
 - **Old analysis file names (#340).** Once per data root and pool, after updating past #340: stop the collector, copy `audio_analysis/` and `fingerprints/` of the root and of the pool, then run `music-intel migrate-audio-analysis-keys --data-dir <root> --pool-dir <pool>`. It renames files, names the ones it left alone, and prints how many captures were skipped because two tracks shared a file name. A second run renames nothing.
 - **Importer skip counts.** Every `import-*` subcommand prints a skip summary when it drops rows (e.g. `import-spotify` reports rows with no track URI; `import-account` reports podcast episodes/audiobooks it can't place). Read that line after every import — a surprisingly high skip count usually means the export directory has the wrong files in it.
+- **An import that stops with `error:`.** Exit code 2 and nothing changed on disk: the folder or file is not there, or the export held no rows for data already stored. Check the path, then whether the export's format changed. Pass `--allow-empty` only when dropping the stored rows is the intent.
 
 ## Day-0 ESH request
 

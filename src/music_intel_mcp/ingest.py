@@ -44,6 +44,26 @@ _TIMESTAMP_FORMAT = "%B %d, %Y at %I:%M%p"
 _WORKBOOK_GLOB = "*.xlsx"
 
 
+class ImportSourceError(Exception):
+    """The export an importer was pointed at is not there (#339).
+
+    "Not found" must never read as "found, and empty": the importers that
+    replace stored rows would drop them for a mistyped path."""
+
+
+def source_files(directory: str | Path, *patterns: str) -> list[Path]:
+    """The files of an export directory matching any of ``patterns``, sorted.
+    Raises :class:`ImportSourceError` when the directory is missing or holds
+    none of them."""
+    root = Path(directory)
+    files = sorted({path for pattern in patterns for path in root.glob(pattern)})
+    if not files:
+        raise ImportSourceError(
+            f"{root} is missing or holds no {' / '.join(patterns)} -- nothing was imported"
+        )
+    return files
+
+
 @dataclass
 class IngestStats:
     """What ``load_ifttt_*`` dropped, so the CLI can surface it rather than let
@@ -157,10 +177,10 @@ def load_ifttt_dir(
 ) -> list[ListenEvent]:
     """Load and merge every IFTTT workbook under ``directory`` into one
     deduped, time-sorted history. Idempotent: re-running yields the same list.
-    Pass a ``stats`` to receive skip counts across the whole directory."""
-    root = Path(directory)
+    Pass a ``stats`` to receive skip counts across the whole directory. No
+    workbook there -> :class:`ImportSourceError`."""
     stats = stats if stats is not None else IngestStats()
     events: list[ListenEvent] = []
-    for workbook in sorted(root.glob(pattern)):
+    for workbook in source_files(directory, pattern):
         events.extend(load_ifttt_workbook(workbook, stats=stats))
     return dedup_events(events)
