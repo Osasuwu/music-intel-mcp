@@ -183,16 +183,20 @@ _UNSAFE_FILENAME = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_NAME_SLUG = 80
 
 
-def record_filename(track_id: str) -> str:
-    """The file name of one track's analysis or fingerprint (#340): a readable
-    part, then a hash of the whole key, which is what tells tracks apart.
+def record_filename(track_id: str, suffix: str = ".json") -> str:
+    """The file name of one track's analysis or fingerprint (#340), and of a
+    cache entry (``shared_store.cache_path``): a readable part, then a hash of
+    the whole key, which is what tells tracks apart.
 
     The readable part alone does not: it turns every run of non-Latin characters
-    into ``_``. Percent-encoding (``encode_cache_key``) would not do either: it
-    writes a Cyrillic letter as six characters, so a long title passes the
-    255-character limit, and it keeps letter case, which Windows ignores."""
+    into ``_``. Percent-encoding would not do either: it writes a
+    Cyrillic letter as six characters, so a long title passes the 255-character
+    limit, and it keeps letter case, which Windows ignores.
+
+    The name stays far below 255 because Windows by default also limits the
+    whole path, folders included, to 260 characters."""
     digest = hashlib.sha256(track_id.encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    return f"{_UNSAFE_FILENAME.sub('_', track_id)[:_MAX_NAME_SLUG]}.{digest}.json"
+    return f"{_UNSAFE_FILENAME.sub('_', track_id)[:_MAX_NAME_SLUG]}.{digest}{suffix}"
 
 
 def legacy_record_filename(track_id: str) -> str:

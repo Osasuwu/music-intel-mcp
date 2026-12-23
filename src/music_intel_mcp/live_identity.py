@@ -43,7 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .identity import IsrcMbidIndex, SpotifyIsrcSource, disambiguate_mbids
 from .models import ListenEvent
-from .shared_store import canonical_track_id, encode_cache_key
+from .shared_store import cache_path, canonical_track_id
 from .store import resolve_data_root
 from .youtube_music import _TOPIC_SUFFIX
 
@@ -363,7 +363,7 @@ class LiveNegativeCache:
         return self.root / "identity" / "live_negative" / f"v{self.schema_version}"
 
     def _path(self, key: str) -> Path:
-        return self.cache_dir / f"{encode_cache_key(key)}.json"
+        return cache_path(self.cache_dir, key)
 
     def get(self, key: str) -> bool:
         """True iff ``key`` has a still-live (unexpired) negative cache entry."""

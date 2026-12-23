@@ -41,8 +41,8 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from .models import TrackRef
 from .shared_store import (
     TrackMetadataRecord,
+    cache_path,
     canonical_track_id,
-    encode_cache_key,
 )
 from .store import resolve_data_root
 
@@ -273,7 +273,7 @@ class IdentityCache:
 
     Keyed by the *input* canonical id (what history knew) so a re-run with the
     same history skips the waterfall entirely. Regenerable and gitignored, like
-    the metadata cache; filenames are percent-encoded for any canonical id.
+    the metadata cache; files are named by ``shared_store.cache_path``.
 
     The ``v<N>`` segment (``schema_version``, #87 AC-D) namespaces the cache by
     the identity-record schema: bumping :data:`IDENTITY_CACHE_SCHEMA_VERSION`
@@ -296,7 +296,7 @@ class IdentityCache:
         return self.root / "identity" / f"v{self.schema_version}"
 
     def _path(self, input_key: str) -> Path:
-        return self.cache_dir / f"{encode_cache_key(input_key)}.json"
+        return cache_path(self.cache_dir, input_key)
 
     def get(self, input_key: str) -> ResolvedIdentity | None:
         path = self._path(input_key)
