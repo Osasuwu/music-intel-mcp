@@ -9,10 +9,20 @@ name: Waiting for human review
 # The verdict is a status, not this job's result: a job started by a push and one started by a review
 # are two check runs, and GitHub counts both, so the red one would block the PR after the approval. A
 # commit has one status per name, the last one written. So the job must not be named like the status.
-# `pull_request_target` runs the copy of this file on `main`; no code of the PR is checked out.
+#
+# Not `pull_request_target`: since 2026-12-02 GitHub blocks it in a public repo that has no Actions
+# event policy allowing it. The run ends in `startup_failure` with no job, so no status is written and
+# every PR waits forever (#336). A fork's PR gets a read-only token and no status either: run this
+# workflow by hand with its number. By hand is also how to repeat a verdict that never came.
 
 on:
-  pull_request_target:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: The PR to give a verdict
+        required: true
+        type: number
+  pull_request:
     types:
       - opened
       - reopened
@@ -43,7 +53,7 @@ jobs:
           script: |
             const NAME = 'waiting-human-review';
             const repo = { owner: context.repo.owner, repo: context.repo.repo };
-            const number = context.payload.pull_request.number;
+            const number = context.payload.pull_request?.number ?? Number(context.payload.inputs.pr_number);
 
             // The event's PR is a snapshot; the API's is current.
             const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number });
