@@ -27,14 +27,17 @@ _HARNESS = """\
 const fixture = JSON.parse(require('fs').readFileSync(0, 'utf8'));
 const context = {
   repo: { owner: '%(owner)s', repo: 'r' },
-  payload: { pull_request: { number: %(pr)d } },
+  payload: fixture.payload,
   serverUrl: 'https://github.com', runId: 1,
 };
-const statuses = [];
+const statuses = [], asked = [];
 const listReviews = 'reviews', listEvents = 'events';
 const github = {
   rest: {
-    pulls: { get: async () => ({ data: fixture.pr }), listReviews },
+    pulls: {
+      get: async (args) => { asked.push(args.pull_number); return { data: fixture.pr }; },
+      listReviews,
+    },
     issues: { listEvents },
     repos: { createCommitStatus: async (args) => { statuses.push(args); } },
   },
@@ -47,7 +50,7 @@ console.log = () => {};
 (async () => {
 %(script)s
 })().then(() => null, (err) => err.message).then(
-  (threw) => process.stdout.write(JSON.stringify({ statuses, threw })),
+  (threw) => process.stdout.write(JSON.stringify({ statuses, threw, asked })),
 );
 """
 
@@ -57,16 +60,27 @@ def _script() -> str:
     return next(s["with"]["script"] for s in steps if "github-script" in s.get("uses", ""))
 
 
-def _run(tmp_path, *, reviews=(), events=(), requested=(), teams=(), labels=(), base="main"):
+def _run(
+    tmp_path,
+    *,
+    reviews=(),
+    events=(),
+    requested=(),
+    teams=(),
+    labels=(),
+    base="main",
+    payload=None,
+):
     node = shutil.which("node")
     if node is None:
         if os.environ.get("CI"):
             pytest.fail("node is required to run the waiting-human-review script in CI")
         pytest.skip("node not available locally")
     harness = tmp_path / "harness.js"
-    values = {"owner": OWNER, "pr": PR_NUMBER, "script": _script()}
+    values = {"owner": OWNER, "script": _script()}
     harness.write_text(_HARNESS % values, encoding="utf-8")
     fixture = {
+        "payload": payload or {"pull_request": {"number": PR_NUMBER}},
         "pr": {
             "head": {"sha": "head"},
             "base": {"ref": base, "repo": {"default_branch": "main"}},
@@ -173,12 +187,21 @@ def test_a_failed_read_overwrites_an_earlier_verdict_and_fails_the_job(tmp_path)
 
 
 def test_a_pr_into_another_branch_gets_no_verdict(tmp_path):
-    assert _run(tmp_path, base="claude/parent") == {"statuses": [], "threw": None}
+    out = _run(tmp_path, base="claude/parent")
+    assert (out["statuses"], out["threw"]) == ([], None)
+
+
+def test_a_run_by_hand_gives_the_verdict_of_the_pr_it_names(tmp_path):
+    out = _run(tmp_path, payload={"inputs": {"pr_number": "12"}})
+    assert out["asked"] == [12]
+    assert [s["state"] for s in out["statuses"]] == ["success"]
 
 
 def test_everything_the_verdict_reads_starts_the_workflow_again():
     triggers = _workflow["on"] if "on" in _workflow else _workflow[True]  # YAML 1.1: `on` -> True
-    pr_types = set(triggers["pull_request_target"]["types"])
+    # GitHub blocks `pull_request_target` in a public repo: the run dies with no job and no status.
+    assert "pull_request_target" not in triggers
+    pr_types = set(triggers["pull_request"]["types"])
     assert {"labeled", "unlabeled", "review_requested", "review_request_removed"} <= pr_types
     assert {"opened", "synchronize", "edited"} <= pr_types
     assert {"submitted", "dismissed"} <= set(triggers["pull_request_review"]["types"])

@@ -57,7 +57,7 @@ The gate never reads PR comments, timestamps or headings, and the reviewer canno
 
 ### code-gate-verdict.yml (Verdict — Base-Pinned)
 
-**Triggers:** `pull_request_target` + `workflow_run` (on code-review completion)
+**Triggers:** `pull_request_target` + `workflow_run` (on code-review completion). Since 2026-12-02 GitHub blocks `pull_request_target` in a public repo with no Actions event policy allowing it, and this repo has none: those runs end in `startup_failure`, and the verdict comes only when the review run ends. No PR stays without one.
 
 **Runs on:** DEFAULT branch only (PR cannot change its own verdict logic)
 
