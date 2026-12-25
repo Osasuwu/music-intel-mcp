@@ -34,11 +34,11 @@ import struct
 import subprocess
 import threading
 import time
-from pathlib import Path
 
 import numpy as np
 
 from ._proc import no_window_flags
+from .resources import loopback_helper_path
 
 _HEADER_SIZE = 16
 _HEADER_FORMAT = "<IIII"
@@ -47,12 +47,7 @@ _HEADER_FORMAT = "<IIII"
 # actually consumed — a safety cap, not the intended capture duration.
 _HELPER_MAX_SECONDS = 3600.0
 
-_HELPER_PATH = (
-    Path(__file__).resolve().parents[2]
-    / "native"
-    / "wasapi_loopback_helper"
-    / "wasapi_loopback_helper.exe"
-)
+_HELPER_PATH = loopback_helper_path()
 
 
 class WasapiLoopbackError(OSError):

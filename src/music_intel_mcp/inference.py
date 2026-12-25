@@ -20,6 +20,8 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+from .resources import models_dir
+
 _DISCOGS_EFFNET_MODEL_PATH_ENV = "DISCOGS_EFFNET_MODEL_PATH"
 _MTG_JAMENDO_MODEL_PATH_ENV = "MTG_JAMENDO_MODEL_PATH"
 
@@ -27,8 +29,8 @@ _MTG_JAMENDO_MODEL_PATH_ENV = "MTG_JAMENDO_MODEL_PATH"
 # external artifacts (see AGENTS.md — AcousticBrainz/MusicBrainz dumps).
 # When the env vars above aren't set, fall back to the model files here
 # (as downloaded from essentia.upf.edu) so `capture-spike` works without
-# per-session env exports.
-_SCRATCH_MODELS_DIR = Path(__file__).resolve().parents[2] / ".scratch" / "models"
+# per-session env exports. The packaged app has its own folder (resources.py).
+_SCRATCH_MODELS_DIR = models_dir()
 _DISCOGS_EFFNET_DEFAULT_FILENAME = "discogs-effnet-bsdynamic-1.onnx"
 _MTG_JAMENDO_DEFAULT_FILENAME = "mtg_jamendo_top50tags-discogs-effnet-1.onnx"
 
