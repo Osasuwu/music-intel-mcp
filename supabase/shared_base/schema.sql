@@ -1,8 +1,8 @@
 -- The shared embedding base (docs/domain/shared-embedding-base.md, #265).
 --
 -- Apply it whole, once, to an empty project of its own (SQL editor or psql).
--- It ends by printing the owner's code. That is the only time the code can be
--- read: the base keeps its hash.
+-- After it nobody has a code. `music-intel shared-owner-code` makes the owner's
+-- on the owner's PC and prints the one line of SQL that lets its hash in.
 --
 -- How it is closed. The key inside the collector app is public by design, so
 -- nothing may rest on it. All tables live in the schema `base`, which the REST
@@ -424,16 +424,3 @@ grant execute on function
     public.shared_stats(text)
 to anon;
 
-
--- --------------------------------------------------------- the first code --
-
--- 26 characters of base32, 128 random bits: nothing to guess.
-with fresh as (
-    select string_agg(substr('abcdefghijklmnopqrstuvwxyz234567',
-        1 + get_byte(uuid_send(gen_random_uuid()), 0) % 32, 1), '') as code
-    from generate_series(1, 26)
-), stored as (
-    insert into base.contributors (code_hash, role, daily_quota)
-    select base.hash_code(code), 'owner', 20000 from fresh
-)
-select code as owner_code_shown_once from fresh;

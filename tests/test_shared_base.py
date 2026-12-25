@@ -4,14 +4,18 @@ schema behind a stand-in for Supabase's REST endpoint."""
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import numpy as np
 import pytest
+import respx
 
 from music_intel_mcp import cli
 from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
 from music_intel_mcp.shared_base import (
+    CODE_ALPHABET,
+    CODE_LENGTH,
     CodeNotAccepted,
     SentLedger,
     SharedBaseUnavailable,
@@ -24,6 +28,7 @@ from music_intel_mcp.shared_base import (
     send_pending,
     wire_record,
 )
+from music_intel_mcp.shared_base_owner import code_hash
 from music_intel_mcp.store import CaptureWindow, UserStore
 
 from ._shared_base_server import KEY, URL, capture, client
@@ -307,7 +312,7 @@ def test_an_invitation_is_a_file_with_the_code_in_its_name(owner, tmp_path, caps
     assert client(code).hello().active is True
     # The name stays here, the base has only a number, and the code is not kept.
     invites = (root / "shared_base" / "invites.jsonl").read_text(encoding="utf-8")
-    assert json.loads(invites) == {"id": 2, "name": "Аня"}
+    assert json.loads(invites) == {"id": 2, "name": "Аня", "code_hash": code_hash(code)}
     assert "Аня" not in "".join(r.content.decode() for r in owner.requests)
 
     assert cli.main(["shared-status", "--data-dir", str(root)]) == 0
@@ -378,11 +383,98 @@ def test_the_copy_holds_the_vectors_as_bytes(owner, tmp_path):
     assert np.allclose(np.frombuffer(blob, "<f2"), vector, atol=2e-3)
 
 
+SECOND_URL = "https://second.example.test"
+
+
+@pytest.fixture
+def lost(owner, second_base, tmp_path, monkeypatch, capsys):
+    """A base with two friends and three records, its copy, and then only a
+    new empty project at another address."""
+    root = str(tmp_path / "root")
+    codes = {}
+    for name in ("stays", "left"):
+        cli.main(["shared-invite", "--data-dir", root, "--name", name])
+        codes[name] = capsys.readouterr().out.split()[-1]
+    friend = UserStore(root=tmp_path / "friend")
+    for i in range(3):
+        capture(friend, f"name:song {i}\x1fartist", seed=i, title=f"Song {i}")
+    send(owner, codes["stays"], friend, app_version="1.2")
+    client(codes["left"]).forget()
+    assert cli.main(["shared-pull", "--data-dir", root]) == 0
+
+    monkeypatch.setenv("MUSIC_INTEL_SHARED_URL", SECOND_URL)
+    monkeypatch.setenv("MUSIC_INTEL_SHARED_CODE", second_base.owner)
+    second_base.codes, second_base.root = codes, root
+    with respx.mock(assert_all_called=False) as router:
+        router.post(url__startswith=SECOND_URL).mock(side_effect=second_base.answer)
+        yield second_base
+
+
+def test_a_lost_base_is_filled_again_from_the_copy(owner, lost, tmp_path, capsys):
+    def content(base):
+        return [{k: v for k, v in row.items() if k != "id"} for row in base.rows()]
+
+    argv = ["--data-dir", lost.root]
+    # The quota ends it halfway; the next day it goes on, not from the start.
+    lost.sql("update base.contributors set daily_quota = 2 returning 1")
+    assert cli.main(["shared-restore", *argv]) == 1
+    assert "run again later: quota" in capsys.readouterr().out
+    assert len(lost.rows()) == 2
+    lost.sql("update base.contributors set used_on = used_on - 1 returning 1")
+    assert cli.main(["shared-restore", *argv]) == 0
+
+    assert content(lost) == content(owner)
+    assert {row["app_version"] for row in lost.rows()} == {"1.2"}
+    # The codes the friends have go on working, but not for the one who left.
+    for name, active in [("stays", True), ("left", False)]:
+        assert lost.call("shared_hello", p_code=lost.codes[name])["active"] is active
+    assert cli.main(["shared-pull", *argv]) == 0
+    assert "3 new, 0 deleted, 3 in" in capsys.readouterr().out
+    assert (tmp_path / "root" / "shared_base-before-restore.sqlite").exists()
+
+
+def test_a_copy_is_not_overwritten_with_another_base(lost, tmp_path, capsys):
+    before = (tmp_path / "root" / "shared_base.sqlite").read_bytes()
+    assert cli.main(["shared-pull", "--data-dir", lost.root]) == 2
+    assert "see shared-restore" in capsys.readouterr().out
+    assert (tmp_path / "root" / "shared_base.sqlite").read_bytes() == before
+
+
+def test_a_living_base_is_not_restored_into_itself(owner, tmp_path, capsys):
+    argv = ["--data-dir", str(tmp_path / "root")]
+    assert cli.main(["shared-restore", *argv]) == 2
+    assert "no copy" in capsys.readouterr().out
+    cli.main(["shared-pull", *argv])
+    assert cli.main(["shared-restore", *argv]) == 2
+    assert "same base" in capsys.readouterr().out
+
+
+def test_the_owners_code_is_made_here_and_only_its_hash_leaves(
+    owner, tmp_path, monkeypatch, capsys
+):
+    monkeypatch.delenv("MUSIC_INTEL_SHARED_CODE")
+    argv = ["--data-dir", str(tmp_path)]
+    assert cli.main(["shared-owner-code", *argv]) == 0
+    printed = capsys.readouterr().out
+    code = (tmp_path / "shared_base" / "owner-code.txt").read_text(encoding="utf-8")
+    assert re.fullmatch(f"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}", code)
+    assert code not in printed
+
+    assert cli.main(["shared-status", *argv]) == 2  # the base has not heard of it
+    owner.sql(printed.splitlines()[1].rstrip(";") + " returning 1")
+    assert cli.main(["shared-status", *argv]) == 0
+    # Asking again gives the same code, not a second one that locks him out.
+    capsys.readouterr()
+    cli.main(["shared-owner-code", *argv])
+    assert capsys.readouterr().out == printed
+
+
 def test_commands_say_what_is_not_set_up(monkeypatch, tmp_path, capsys):
     for name in ("URL", "KEY", "CODE"):
         monkeypatch.delenv(f"MUSIC_INTEL_SHARED_{name}", raising=False)
     assert cli.main(["shared-status", "--data-dir", str(tmp_path)]) == 2
     assert capsys.readouterr().out == (
         "error: shared base: not set: "
-        "MUSIC_INTEL_SHARED_URL, MUSIC_INTEL_SHARED_KEY, MUSIC_INTEL_SHARED_CODE\n"
+        "MUSIC_INTEL_SHARED_URL, MUSIC_INTEL_SHARED_KEY, "
+        "MUSIC_INTEL_SHARED_CODE (or run shared-owner-code)\n"
     )

@@ -1,6 +1,6 @@
 ## Friends' collector (#367)
 
-> **Status: built as a draft, not locked.** The same four choices of the owner as in [Shared embedding base](shared-embedding-base.md) are open. No friend has the app.
+> **Status: locked by the owner on 2026-12-25** (his four decisions are in [Shared embedding base](shared-embedding-base.md)). No friend has the app: first it runs for a day on the owner's PC with a real Spotify.
 
 The app a friend installs: one window with the terms and one button, then a tray icon. It records whole tracks from the Spotify desktop app and sends their embeddings to the shared base. It is a different program from the owner's tray collector (`desktop_app.py`), which knows his history and his keys and stores under his data root. Code: `track_capture.py` (what is recorded), `friend_app.py` (the two loops, the icon), `friend_window.py` (the terms), `packaging/` (the installer).
 

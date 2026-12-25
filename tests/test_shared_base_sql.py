@@ -4,15 +4,12 @@ Postgres and called the way the REST API calls it, as the role ``anon``."""
 from __future__ import annotations
 
 import base64
-import re
 
 import numpy as np
 import pytest
 
 from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
 from music_intel_mcp.shared_base import (
-    CODE_ALPHABET,
-    CODE_LENGTH,
     encode_embedding,
     encode_fingerprint,
 )
@@ -60,13 +57,6 @@ def test_a_record_comes_back_from_the_base_as_it_was_sent(base):
     assert {key: row[key] for key in sent} == sent
     # And nothing beside it but the row's number and the app's version.
     assert set(row) - set(sent) == {"id", "app_version"}
-
-
-def test_the_owner_code_is_random_and_only_its_hash_is_kept(base):
-    assert re.fullmatch(f"[{CODE_ALPHABET}]{{{CODE_LENGTH}}}", base.owner)
-    assert base.sql("select code_hash, role from base.contributors") == [
-        (code_hash(base.owner), "owner")
-    ]
 
 
 def test_nobody_reaches_the_tables_or_the_inner_functions(base):

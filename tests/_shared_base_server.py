@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -88,9 +89,22 @@ class SharedBaseServer:
 
 @pytest.fixture
 def shared_base(shared_base_pg, request):
+    with _fresh_base(shared_base_pg, request.node.name) as base:
+        yield base
+
+
+@pytest.fixture
+def second_base(shared_base_pg, request):
+    """Another project, as after the first one is lost."""
+    with _fresh_base(shared_base_pg, f"second_{request.node.name}") as base:
+        yield base
+
+
+@contextmanager
+def _fresh_base(shared_base_pg, title: str):
     import psycopg
 
-    name = re.sub(r"\W", "_", request.node.name.lower())[:50]
+    name = re.sub(r"\W", "_", title.lower())[:50]
     uri = shared_base_pg.get_uri()
     with psycopg.connect(uri, autocommit=True) as root:
         root.execute(f'drop database if exists "{name}"')
@@ -104,10 +118,13 @@ def shared_base(shared_base_pg, request):
             "alter default privileges in schema public grant execute on functions "
             "to anon, authenticated"
         )
-        cursor = admin.execute(SCHEMA.read_text(encoding="utf-8"))
-        while cursor.nextset():
-            pass
-        [(owner,)] = cursor.fetchall()
+        admin.execute(SCHEMA.read_text(encoding="utf-8"))
+        owner = new_code()
+        admin.execute(
+            "insert into base.contributors (code_hash, role, daily_quota) "
+            "values (%s, 'owner', 20000)",
+            (code_hash(owner),),
+        )
         yield SharedBaseServer(admin, owner)
 
 

@@ -1,6 +1,6 @@
 ## Shared embedding base (#265)
 
-> **Status: built as a draft, not locked.** The owner asked for the base on 2026-12-25: friends run only the collector and their embeddings arrive in a common base. Four choices are still his: where it is hosted, how the file reaches the friends, the 30-day link between a row and its sender, and the automatic model download. Until he answers, nothing here is a decision.
+> **Status: locked by the owner on 2026-12-25, not deployed.** Friends run only the collector and their embeddings arrive in a common base. He decided four things: a new free Supabase project of his own; the installer handed over by him, unsigned, to the first friends; a link between a row and its sender for 30 days, with titles visible to him and the friends told so; the app downloads the model from its publisher. Creating the project, building the binary and handing it over are his own steps.
 
 A **shared base** is one Postgres project that holds track-level embeddings from several people: the owner's own captures and what his friends' collectors send. Code: `supabase/shared_base/schema.sql` (the base), `shared_base.py` (the client), `shared_base_owner.py` (the owner's commands). It is not the node pool (`data/pool/`): the pool is what `analyze` and the replay queue read, and the base does not feed it.
 
@@ -36,13 +36,23 @@ Not in it: the time, the person, the app, the loudness (`input_rms` follows a pe
 - **Who sent a row**, and on what day, is kept for 30 days in a separate table. That is what `shared_forget` and `shared-revoke --delete-rows` work with. After that nobody can tell, and nobody can take the row back. There are only a few contributors, so "anonymous" would be too strong a word: a track the owner never plays came from one of three people.
 - **Size.** A row takes about 9.5 KB. The base stops at 45,000 rows, below the free plan's 500 MB. The owner's replay queue is about 12,500 tracks.
 
+### The free plan sleeps and has no backups
+
+Supabase pauses a free project after a week with too little database activity, and can restore a paused one for 90 days (its FAQ and changelog, read 2026-12-25). The free plan has no backups. So:
+
+- **Nothing is lost while it sleeps.** A paused project answers with an error, not with a verdict, and a record is finished only by a verdict. The friend's app keeps its files and tries again within the hour. The recording goes on.
+- **It is kept awake by use.** Every running friend's app asks the base several times a day, and the owner's PC runs `shared-pull` once a day. Supabase calls a few requests a day usually enough, not guaranteed. It mails the owner before a pause, and he restores the project with one button.
+- **The daily pull is the backup.** `shared-restore` fills a new project from the copy and lets in the codes the friends already have, except ended ones. The daily quota splits a full base over three runs. The friends then need a build with the new address, and keep their codes. The links are not in the copy, so after a restore a friend can no longer take back the older rows by themselves.
+
 ### The owner's side
 
 | Command | What it does |
 |---|---|
+| `shared-owner-code` | Makes the owner's code, once. The code stays in `<data root>/shared_base/owner-code.txt`; what is printed is the SQL line with its hash |
 | `shared-invite --name … [--installer …]` | Makes a code and a copy of the installer named with it. The name stays in `<data root>/shared_base/invites.jsonl` |
 | `shared-push --source …` | Sends his own records. Each source is named explicitly: replay records can wait for the window decision (#312) |
-| `shared-pull` | Updates the local copy, `shared_base.sqlite` beside the pool. It is the only backup. Deletions reach it too |
+| `shared-pull` | Updates the local copy, `shared_base.sqlite` beside the pool. Runs daily: it is the only backup. Deletions reach it too |
+| `shared-restore` | Fills a new, empty project from the copy. The old copy stays under another name |
 | `shared-status`, `shared-revoke` | Size, contributors, ending a code |
 
 The copy is not a pool on purpose. A friend's record in the pool would take a slot under first-write-wins, and in the timbre step it would sit in another window group.
