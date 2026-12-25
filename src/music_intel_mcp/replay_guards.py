@@ -36,6 +36,8 @@ holds and ``continue`` otherwise; it never answers ``stop``.
   on #280 (2026-12-04): pycaw/comtypes for Core Audio; yield on ``PLAYING`` and
   rendering. The quiet window restarts at each rendering poll, which absorbs a
   quiet passage that reads silent for a poll (the counter raised there).
+  A replay on an account of its own runs without this guard (#361): capture is
+  per process, so the participant's own sound does not reach the replay's.
 
 Journal: ``replay_guard_journal.jsonl`` under the data root gets one line for
 every failing check and one for every change of a guard's result (so the
@@ -404,12 +406,13 @@ class _Yield(Protocol):
 
 
 class ReplayGuards:
-    """The ``control_source``: audibility first, then the SMTC yield."""
+    """The ``control_source``: audibility first, then the SMTC yield. With no
+    SMTC yield (``None``, #361) only the audibility check can pause the run."""
 
     def __init__(
         self,
         audibility: _Audibility,
-        smtc_yield: _Yield,
+        smtc_yield: _Yield | None,
         *,
         journal_path: Path | None,
         notifier: Notifier | None = None,
@@ -470,6 +473,8 @@ class ReplayGuards:
                     self._notifier, "Replay paused: audibility check failed", result.reason
                 )
             return "pause"
+        if self._yield is None:
+            return "continue"
         pause = self._yield.should_pause()
         app = getattr(self._yield, "listening_app", None)
         self._record_smtc_read(getattr(self._yield, "read_error", None))
@@ -665,27 +670,35 @@ def build_replay_guards(
     notifier: Notifier | None = None,
     own_tracks: ReplayOwnTracks | None = None,
     quiet_resume_s: float = QUIET_RESUME_S,
+    yield_to_listening: bool = True,
 ) -> ReplayGuards:  # pragma: no cover - wires the Windows readers
     """The production guards for the replay browser named by its SMTC AUMID.
     ``own_tracks`` is the log the replay's driver notes its tracks into (#310);
     ``quiet_resume_s`` is how long the organic sessions must stay quiet before
-    the SMTC yield lets the replay resume (#325). Every Windows read is
-    bounded (#311), each on its own COM-initialised worker thread."""
+    the SMTC yield lets the replay resume (#325). ``yield_to_listening`` false
+    leaves the SMTC yield out: the replay has an account of its own (#361).
+    Every Windows read is bounded (#311), each on its own COM-initialised
+    worker thread."""
     _import_core_audio()
     stem = _app_stem(browser_app_id)
 
     def bounded(read, name: str) -> BoundedReader:
         return BoundedReader(read, name=name, thread_scope=com_thread_scope)
 
-    return ReplayGuards(
-        AudibilityCheck(bounded(read_default_endpoint, "default endpoint"), browser_stem=stem),
+    smtc_yield = (
         SmtcYield(
             bounded(read_smtc_sessions, "SMTC"),
             bounded(read_render_peaks, "render peaks"),
             browser_stem=stem,
             own_tracks=own_tracks,
             quiet_resume_s=quiet_resume_s,
-        ),
+        )
+        if yield_to_listening
+        else None
+    )
+    return ReplayGuards(
+        AudibilityCheck(bounded(read_default_endpoint, "default endpoint"), browser_stem=stem),
+        smtc_yield,
         journal_path=replay_guard_journal_path(store),
         notifier=notifier,
     )
