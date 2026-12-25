@@ -10,8 +10,9 @@ stage and the offline part of the report:
    and ``MIN_VALID_PLAYS``). The sample is kept in
    ``section_probe/offline_sample.json`` so a later run resumes it.
 2. **Find the audio.** The history carries no ``youtube_id``, so yt-dlp runs
-   ``ytsearch5`` on artist and title, and the first result whose duration is
-   within 2 s of Spotify's ``duration_ms`` is taken (``match_candidate``).
+   ``ytsearch5`` on artist and title, and the first result is taken whose
+   duration is within 2 s of Spotify's ``duration_ms`` and whose title and
+   channel say it is this track in this version (``match_candidate``, #371).
 3. **Decode in memory** through the stream-decode backend
    (``stream_decode.YtDlpStreamDecodeSource``): yt-dlp extracts the stream
    URL, ffmpeg decodes it to a pipe. No audio file is written.
@@ -68,6 +69,7 @@ from .stream_decode import (
     journaled_outcome,
     redact_urls,
 )
+from .youtube_match import mismatch
 
 OFFLINE_SAMPLE_SIZE = 2000
 """Domain doc: "2,000 random tracks from the owner's ≥3-play replay population"."""
@@ -106,10 +108,12 @@ _PATCH_SECONDS = _PATCH_FRAMES * _MEL_HOP_SAMPLES / DISCOGS_EFFNET_SAMPLE_RATE
 
 ProbeOutcome = str
 """``ok``; ``unmatched`` (no spotify id, duration lookup failed, search failed,
-no results); ``duration_rejected`` (results, none within 2 s); ``unavailable``
-(the video is gone); ``decode_failed`` (this decode attempt failed, a later run
-tries again); ``short`` (the decode stopped before the video's end, tried again
-too); ``silent`` (the decoded track is below the silence gate)."""
+no results); ``duration_rejected`` (results, none within 2 s);
+``title_rejected`` (some within 2 s, none of them this track by title, version
+and artist, #371); ``unavailable`` (the video is gone); ``decode_failed`` (this
+decode attempt failed, a later run tries again); ``short`` (the decode stopped
+before the video's end, tried again too); ``silent`` (the decoded track is below
+the silence gate)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -182,6 +186,8 @@ def _load_or_draw_sample(store: UserStore, *, sample_size: int, seed: int) -> li
 class SearchCandidate:
     video_id: str
     duration_s: float | None
+    title: str | None = None
+    channel: str | None = None
 
 
 class YouTubeSearch(Protocol):
@@ -211,6 +217,8 @@ class YtDlpYouTubeSearch:
             SearchCandidate(
                 video_id=entry["id"],
                 duration_s=float(entry["duration"]) if entry.get("duration") else None,
+                title=entry.get("title"),
+                channel=entry.get("channel") or entry.get("uploader"),
             )
             for entry in (info or {}).get("entries") or []
             if entry and entry.get("id")
@@ -222,17 +230,23 @@ def search_query(track: TrackRef) -> str:
 
 
 def match_candidate(
-    candidates: list[SearchCandidate], spotify_duration_s: float
-) -> SearchCandidate | None:
+    candidates: list[SearchCandidate], track: TrackRef, spotify_duration_s: float
+) -> tuple[SearchCandidate | None, list[str]]:
     """The first candidate, in result order, whose duration is within
-    ``DURATION_TOLERANCE_S`` of Spotify's; a candidate with no duration never
-    matches."""
+    ``DURATION_TOLERANCE_S`` of Spotify's and that :func:`mismatch` finds
+    nothing against, with the reasons the earlier ones of that duration were
+    passed over. A candidate with no duration never matches."""
+    passed_over: list[str] = []
     for candidate in candidates:
         if candidate.duration_s is None:
             continue
-        if abs(candidate.duration_s - spotify_duration_s) <= DURATION_TOLERANCE_S:
-            return candidate
-    return None
+        if abs(candidate.duration_s - spotify_duration_s) > DURATION_TOLERANCE_S:
+            continue
+        why = mismatch(track, candidate.title, candidate.channel)
+        if why is None:
+            return candidate, passed_over
+        passed_over.append(f"{candidate.video_id}: {why}")
+    return None, passed_over
 
 
 # --------------------------------------------------------------------------- #
@@ -526,6 +540,8 @@ class OfflineJournalEntry:
     youtube_id: str | None = None
     spotify_duration_s: float | None = None
     youtube_duration_s: float | None = None
+    youtube_title: str | None = None
+    youtube_channel: str | None = None
     candidate_durations_s: list[float | None] = field(default_factory=list)
 
 
@@ -653,7 +669,16 @@ def _probe_one(
     if not candidates:
         return OfflineJournalEntry(track_id, "unmatched", at, reason="no_results", **base)
     durations = [c.duration_s for c in candidates]
-    match = match_candidate(candidates, target)
+    match, passed_over = match_candidate(candidates, track, target)
+    if match is None and passed_over:
+        return OfflineJournalEntry(
+            track_id,
+            "title_rejected",
+            at,
+            reason="; ".join(passed_over),
+            candidate_durations_s=durations,
+            **base,
+        )
     if match is None:
         return OfflineJournalEntry(
             track_id,
@@ -667,6 +692,8 @@ def _probe_one(
         **base,
         "youtube_id": match.video_id,
         "youtube_duration_s": match.duration_s,
+        "youtube_title": match.title,
+        "youtube_channel": match.channel,
         "candidate_durations_s": durations,
     }
     try:
@@ -689,6 +716,8 @@ def _probe_one(
             "youtube_id": match.video_id,
             "spotify_duration_s": target,
             "youtube_duration_s": match.duration_s,
+            "youtube_title": match.title,
+            "youtube_channel": match.channel,
             "decoded_duration_s": embeddings.duration_s,
             "input_rms": _rms(frame.samples),
             "sample_rate": DISCOGS_EFFNET_SAMPLE_RATE,
@@ -707,8 +736,8 @@ def _probe_one(
 # report (offline part)
 
 
-_SEARCHED_OUTCOMES = {"ok", "duration_rejected", "unavailable", "decode_failed", "short", "silent"}
 _MATCHED_OUTCOMES = {"ok", "unavailable", "decode_failed", "short", "silent"}
+_SEARCHED_OUTCOMES = _MATCHED_OUTCOMES | {"duration_rejected", "title_rejected"}
 
 
 @dataclass
@@ -735,7 +764,7 @@ def sample_label(valid: int) -> str:
 def offline_report(store: UserStore) -> OfflineReport:
     """What the offline journal alone settles: the valid count and its label,
     the YouTube match rate, and every rejected track with its reason. The
-    match rate counts the tracks that reached the search (a result within 2 s
+    match rate counts the tracks that reached the search (an accepted result
     over those searched); the ones with no Spotify id or no duration never
     did."""
     journal = read_offline_journal(store)

@@ -144,18 +144,33 @@ def test_sample_is_random_reproducible_by_seed_and_capped_at_size():
 # match
 
 
+SONG_A = TrackRef(spotify_id="aaa", name="Song A", artist="Band A")
+
+
 def test_match_takes_first_result_within_two_seconds():
     candidates = [
-        SearchCandidate("live", 260.0),
-        SearchCandidate("edge", 202.0),
-        SearchCandidate("closer", 200.5),
+        SearchCandidate("long", 260.0, "Song A", "Band A"),
+        SearchCandidate("edge", 202.0, "Song A", "Band A"),
+        SearchCandidate("closer", 200.5, "Song A", "Band A"),
     ]
-    assert match_candidate(candidates, 200.0) == SearchCandidate("edge", 202.0)
+    assert match_candidate(candidates, SONG_A, 200.0) == (candidates[1], [])
 
 
 def test_match_rejects_results_outside_two_seconds_or_without_duration():
-    candidates = [SearchCandidate("long", 202.01), SearchCandidate("unknown", None)]
-    assert match_candidate(candidates, 200.0) is None
+    candidates = [
+        SearchCandidate("long", 202.01, "Song A", "Band A"),
+        SearchCandidate("unknown", None, "Song A", "Band A"),
+    ]
+    assert match_candidate(candidates, SONG_A, 200.0) == (None, [])
+
+
+def test_match_passes_over_another_song_of_the_same_length_for_a_later_result():
+    # #371: the first result within 2 s was taken whatever its title said
+    candidates = [
+        SearchCandidate("other", 200.0, "Another Tune", "Band A"),
+        SearchCandidate("right", 201.0, "Band A - Song A (Official Video)", "Band A"),
+    ]
+    assert match_candidate(candidates, SONG_A, 200.0) == (candidates[1], ["other: other title"])
 
 
 # --------------------------------------------------------------------------- #
@@ -292,11 +307,11 @@ def _probe_world(tmp_path):
     durations = {"aaa": 30.0, "bbb": 200.0, "ccc": 30.0, "eee": 30.0, "fff": 30.0}
     search = FakeSearch(
         {
-            "Band A Song A": [SearchCandidate("ytA", 31.5)],
+            "Band A Song A": [SearchCandidate("ytA", 31.5, "Song A (Audio)", "Band A")],
             "Band B Song B": [SearchCandidate("ytB1", 260.0), SearchCandidate("ytB2", 150.0)],
             "Band C Song C": [],
-            "Band E Song E": [SearchCandidate("ytE", 30.0)],
-            "Band F Song F": [SearchCandidate("ytF", 30.0)],
+            "Band E Song E": [SearchCandidate("ytE", 30.0, "Song E", "Band E")],
+            "Band F Song F": [SearchCandidate("ytF", 30.0, "Song F", "Band F")],
         }
     )
     decoder = FakeDecoder(
@@ -339,6 +354,8 @@ def test_run_writes_four_gain_modes_at_hop_64_in_float16_and_no_audio(tmp_path):
     assert track.meta["youtube_id"] == "ytA"
     assert track.meta["spotify_duration_s"] == 30.0
     assert track.meta["youtube_duration_s"] == 31.5
+    assert track.meta["youtube_title"] == "Song A (Audio)"
+    assert track.meta["youtube_channel"] == "Band A"
     # only embeddings and journals: no audio file anywhere under the root
     written = {p.suffix for p in store.root.rglob("*") if p.is_file()}
     assert written <= {".jsonl", ".npz", ".json"}
@@ -353,6 +370,8 @@ def test_run_journals_every_rejected_track_with_its_reason(tmp_path):
 
     by_track = {line["track_id"]: line for line in _journal(store)}
     assert by_track["spotify:aaa"]["outcome"] == "ok"
+    assert by_track["spotify:aaa"]["youtube_title"] == "Song A (Audio)"
+    assert by_track["spotify:aaa"]["youtube_channel"] == "Band A"
     assert by_track["spotify:bbb"]["outcome"] == "duration_rejected"
     assert by_track["spotify:bbb"]["candidate_durations_s"] == [260.0, 150.0]
     assert by_track["spotify:ccc"]["outcome"] == "unmatched"
@@ -367,6 +386,28 @@ def test_run_journals_every_rejected_track_with_its_reason(tmp_path):
         if line["outcome"] != "ok":
             assert line["reason"]
             assert not offline_track_path(store, line["track_id"]).exists()
+
+
+def test_a_track_whose_only_results_are_other_recordings_is_rejected_once(tmp_path):
+    # #371: own outcome with a reason, searched but not matched, not retried
+    store, search, decoder, durations = _probe_world(tmp_path)
+    search.results["Band A Song A"] = [
+        SearchCandidate("yt1", 30.0, "Another Tune", "Band A"),
+        SearchCandidate("yt2", 30.5, "Song A (cover)", "Band A fan"),
+        SearchCandidate("yt3", 90.0, "Song A", "Band A"),
+    ]
+
+    _run(store, search, decoder, durations)
+    _run(store, search, decoder, durations)
+
+    line = {x["track_id"]: x for x in _journal(store)}["spotify:aaa"]
+    assert line["outcome"] == "title_rejected"
+    assert line["reason"] == "yt1: other title; yt2: other version (cover)"
+    assert line["candidate_durations_s"] == [30.0, 30.5, 90.0]
+    assert search.queries.count("Band A Song A") == 1
+    assert not {"yt1", "yt2", "yt3"} & set(decoder.decoded)
+    report = offline_report(store)
+    assert (report.searched, report.matched) == (5, 2)
 
 
 def test_duration_lookup_failure_is_journaled_not_fatal(tmp_path):
