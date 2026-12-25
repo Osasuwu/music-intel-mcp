@@ -6,7 +6,17 @@
 #
 # Needs Python 3.12, the VS C++ Build Tools and Inno Setup 6. Result:
 # dist\music-intel-setup.exe
+#
+# A build for friends also takes the address of the shared base, its
+# publishable key and the name its texts call the base's owner by. Without
+# them the app starts, says that it has nowhere to send, and ends.
+param(
+    [string]$SharedUrl = "",
+    [string]$SharedKey = "",
+    [string]$Owner = ""
+)
 $ErrorActionPreference = "Stop"
+if ($SharedUrl -and -not ($SharedKey -and $Owner)) { throw "-SharedUrl also needs -SharedKey and -Owner" }
 
 $root = Split-Path -Parent $PSScriptRoot
 $build = Join-Path $root "build"
@@ -50,6 +60,12 @@ if (-not (Test-Path $fpcalc)) {
     Expand-Archive -Path $zip -DestinationPath (Join-Path $build "fpcalc") -Force
     $exe = Get-ChildItem (Join-Path $build "fpcalc") -Filter fpcalc.exe -Recurse | Select-Object -First 1
     Copy-Item $exe.FullName $fpcalc
+}
+
+$address = Join-Path $build "shared_base.json"
+if (Test-Path $address) { Remove-Item $address }
+if ($SharedUrl) {
+    @{ url = $SharedUrl; key = $SharedKey; owner = $Owner } | ConvertTo-Json | Set-Content -Path $address -Encoding UTF8
 }
 
 Invoke-Step "Licence texts" {

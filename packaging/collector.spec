@@ -4,6 +4,7 @@ from pathlib import Path
 
 ROOT = Path(SPECPATH).parent
 BIN = ROOT / "build" / "bin"
+ADDRESS = ROOT / "build" / "shared_base.json"  # only in a build for friends
 
 a = Analysis(
     [str(ROOT / "packaging" / "collector_entry.py")],
@@ -16,6 +17,7 @@ a = Analysis(
         (str(ROOT / "LICENSE"), "licenses"),
         (str(ROOT / "packaging" / "THIRD_PARTY.md"), "licenses"),
         (str(ROOT / "build" / "licenses"), "licenses"),
+        *([(str(ADDRESS), ".")] if ADDRESS.exists() else []),
     ],
     # Imported by winsdk's compiled modules, so the analysis cannot see them.
     hiddenimports=[

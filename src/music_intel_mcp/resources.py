@@ -11,8 +11,10 @@ the bundle folder is replaced by every update and removed on uninstall.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 _CHECKOUT = Path(__file__).resolve().parents[2]
@@ -54,3 +56,24 @@ def fpcalc_command() -> str:
     if is_packaged():
         return str(_bundled_bin("fpcalc.exe"))
     return "fpcalc"
+
+
+@dataclass(frozen=True)
+class SharedBaseAddress:
+    """Where a friend's app sends (#265). Not a secret: the key opens nothing
+    without a personal code. ``owner`` is the name the app's texts use."""
+
+    url: str
+    key: str
+    owner: str
+
+
+def shared_base_address() -> SharedBaseAddress | None:
+    """``shared_base.json``, put into the bundle by ``packaging/build.ps1``.
+    ``None`` in a checkout and in a build made without an address."""
+    if not is_packaged():
+        return None
+    path = Path(sys._MEIPASS) / "shared_base.json"  # type: ignore[attr-defined]
+    if not path.is_file():
+        return None
+    return SharedBaseAddress(**json.loads(path.read_text(encoding="utf-8-sig")))

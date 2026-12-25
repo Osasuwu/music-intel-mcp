@@ -9,7 +9,7 @@ A **shared base** is one Postgres project that holds track-level embeddings from
 **What reads it.** Nothing yet. Three things keep the collection usable for a reader that does not exist:
 
 - every record names its window, so records of different windows are never mixed (#313);
-- the friend's app (a later PR) keeps an embedding of every ~20 s of the track on their PC, so that another window (#312) can be computed there without listening again;
+- the friend's app ([Friends' collector](friends-collector.md)) keeps an embedding of every ~20 s of the track on their PC, so that another window (#312) can be computed there without listening again;
 - before the first friend starts, the owner's own live captures are compared with his replay captures of the same tracks.
 
 ### One record
@@ -33,7 +33,7 @@ Not in it: the time, the person, the app, the loudness (`input_rms` follows a pe
 - **Several captures of one track.** Up to three are kept per key, model, source and window. They check each other, and a bad first capture does not block a good second one.
 - **What the sender learns.** `taken` for a new record, for a repeat and for a fourth capture alike. Otherwise a friend could find out what the others listen to.
 - **Later or never.** A spent quota, a full base and a model version the base does not know yet mean `later`, and the client keeps the record. Only a malformed record is `refused`, and a newer version of the app offers it again.
-- **Who sent a row** is kept for 30 days in a separate table. That is what `shared_forget` and `shared-revoke --delete-rows` work with. After that nobody can tell, and nobody can take the row back. There are only a few contributors, so "anonymous" would be too strong a word: a track the owner never plays came from one of three people.
+- **Who sent a row**, and on what day, is kept for 30 days in a separate table. That is what `shared_forget` and `shared-revoke --delete-rows` work with. After that nobody can tell, and nobody can take the row back. There are only a few contributors, so "anonymous" would be too strong a word: a track the owner never plays came from one of three people.
 - **Size.** A row takes about 9.5 KB. The base stops at 45,000 rows, below the free plan's 500 MB. The owner's replay queue is about 12,500 tracks.
 
 ### The owner's side

@@ -1,4 +1,4 @@
-; Installer of the collector. Per user, no administrator rights, no pages to
+﻿; Installer of the collector. Per user, no administrator rights, no pages to
 ; click through: it unpacks and starts the app, which asks its one question in
 ; its own window.
 ;
@@ -41,8 +41,13 @@ Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-ru.DeleteData=Удалить и данные сборщика на этом компьютере (анализ треков, журнал, модели)?
-en.DeleteData=Also delete the collector's data on this computer (track analyses, log, models)?
+ru.DeleteData=Удалить и данные сборщика на этом компьютере (анализ треков, журнал, модель)?
+en.DeleteData=Also delete the collector's data on this computer (track analyses, log, model)?
+
+ru.Forget=Удалить из общей базы то, что отправлено с этого компьютера за последние 30 дней?
+en.Forget=Delete from the shared base what this computer sent in the last 30 days?
+ru.NotForgotten=Не получилось: база не ответила. Попроси удалить того, кто дал тебе эту программу.
+en.NotForgotten=It did not work: the base did not answer. Ask the person who gave you this app.
 
 [InstallDelete]
 ; An update must not leave modules of the previous version behind.
@@ -119,10 +124,26 @@ begin
   end;
 end;
 
+procedure OfferToForget;
+var
+  ResultCode: Integer;
+begin
+  if not FileExists(DataHome + '\invite-code.txt') then
+    exit;
+  if SuppressibleMsgBox(CustomMessage('Forget'), mbConfirmation, MB_YESNO, IDNO) <> IDYES then
+    exit;
+  if not Exec(ExpandConstant('{app}\music-intel-collector.exe'), '--forget', '', SW_HIDE,
+    ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then
+    SuppressibleMsgBox(CustomMessage('NotForgotten'), mbError, MB_OK, IDOK);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopRunningApp;
+    OfferToForget;
+  end;
   if (CurUninstallStep = usPostUninstall) and DirExists(DataHome) then
     if SuppressibleMsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO, IDNO) = IDYES then
       DelTree(DataHome, True, True, True);

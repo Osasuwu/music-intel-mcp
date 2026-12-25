@@ -1,13 +1,13 @@
-"""The four model files the collector needs, pinned by SHA-256, and their
+"""The model file the friends' collector needs, pinned by SHA-256, and its
 download from the publisher.
+
+It is the embedding model alone. The classifier only reads the embedding, so
+tags can be computed later, on another machine.
 
 The models are MTG's (CC BY-NC-ND 4.0) and this project never redistributes
 them (``docs/domain/continuous-capture-desktop-app.md``): nothing here or in
 the packaged app carries a copy. :func:`ensure_model_files` has the user's own
 machine fetch them from essentia.upf.edu, the address MTG publishes them at.
-
-Each ``.onnx`` needs its ``.json`` sidecar: without the label list the
-classifier's tags are named ``label_0`` … (``inference._load_labels``).
 
 A file counts as present only when its hash matches, so a download cut off
 halfway, or a file the publisher replaced, is never loaded as a model.
@@ -22,9 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-_BASE_URL = "https://essentia.upf.edu/models"
-_EFFNET_URL = f"{_BASE_URL}/feature-extractors/discogs-effnet"
-_TOP50_URL = f"{_BASE_URL}/classification-heads/mtg_jamendo_top50tags"
+_EFFNET_URL = "https://essentia.upf.edu/models/feature-extractors/discogs-effnet"
 
 _CHUNK = 1 << 16
 _TIMEOUT_S = 60.0
@@ -42,27 +40,12 @@ class ModelFile:
     sha256: str
 
 
-# Hashes of the files as the publisher served them on 2026-12-25.
+# The hash of the file as the publisher served it on 2026-12-25.
 MODEL_FILES: tuple[ModelFile, ...] = (
     ModelFile(
         "discogs-effnet-bsdynamic-1.onnx",
         f"{_EFFNET_URL}/discogs-effnet-bsdynamic-1.onnx",
         "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
-    ),
-    ModelFile(
-        "discogs-effnet-bsdynamic-1.json",
-        f"{_EFFNET_URL}/discogs-effnet-bsdynamic-1.json",
-        "a2e85b2e7372d5f8e0f35bdd6aeae1139f101087d183d0b2fb60b0ea0f01a0ff",
-    ),
-    ModelFile(
-        "mtg_jamendo_top50tags-discogs-effnet-1.onnx",
-        f"{_TOP50_URL}/mtg_jamendo_top50tags-discogs-effnet-1.onnx",
-        "4a02efe69b4b8e64cfcbe2025f6e7307377cae9e8b6d766b9e12148ca69beac6",
-    ),
-    ModelFile(
-        "mtg_jamendo_top50tags-discogs-effnet-1.json",
-        f"{_TOP50_URL}/mtg_jamendo_top50tags-discogs-effnet-1.json",
-        "379441a7b9a857c0b0eab0bd5115fd2c845009b25a0a6cc80494ac57eaa15d61",
     ),
 )
 

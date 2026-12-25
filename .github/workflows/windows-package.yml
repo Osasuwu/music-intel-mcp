@@ -16,7 +16,10 @@ on:
       - "src/music_intel_mcp/resources.py"
       - "src/music_intel_mcp/model_files.py"
       - "src/music_intel_mcp/collector_*.py"
-      - "src/music_intel_mcp/desktop_app.py"
+      - "src/music_intel_mcp/friend_*.py"
+      - "src/music_intel_mcp/track_capture.py"
+      - "src/music_intel_mcp/shared_base.py"
+      - "src/music_intel_mcp/nowplaying.py"
       - "src/music_intel_mcp/inference.py"
       - "src/music_intel_mcp/chromaprint_fpcalc.py"
 
@@ -51,7 +54,7 @@ jobs:
           }
 
       - name: Build
-        run: ./packaging/build.ps1
+        run: ./packaging/build.ps1 -SharedUrl http://127.0.0.1:8599 -SharedKey publishable -Owner Пётр
 
       # The name carries a code, as in the copy a friend gets; "(1)" is what a browser adds.
       - name: Install from a personal copy, silently
@@ -75,6 +78,13 @@ jobs:
           $p = Start-Process $exe -ArgumentList "--self-test", "`"$report`"", "--download-models" -Wait -PassThru
           if (Test-Path $report) { Get-Content -Raw $report } else { "no report written" }
           if ($p.ExitCode -ne 0) { throw "self-test exit code $($p.ExitCode)" }
+
+      - name: First start, consent, sending, leaving
+        env:
+          PYTHONUTF8: "1"
+        run: |
+          python packaging/first_run_check.py "$env:LOCALAPPDATA\Programs\music-intel-collector\music-intel-collector.exe" 8599 abcdefghijklmnopqrstuvwx23
+          if ($LASTEXITCODE -ne 0) { Get-Content "$env:LOCALAPPDATA\music-intel\collector.log"; throw "exit code $LASTEXITCODE" }
 
       - name: Uninstall, silently
         run: |

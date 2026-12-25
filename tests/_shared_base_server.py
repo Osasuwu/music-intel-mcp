@@ -11,11 +11,18 @@ import re
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
+import respx
 
+from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
+from music_intel_mcp.shared_base import HttpSharedBase
 from music_intel_mcp.shared_base_owner import code_hash, new_code
+from music_intel_mcp.store import CaptureWindow, UserStore
 
 SCHEMA = Path(__file__).resolve().parents[1] / "supabase" / "shared_base" / "schema.sql"
+URL = "https://project.example.test"
+KEY = "name:song\x1fartist"
 
 
 @pytest.fixture(scope="session")
@@ -102,3 +109,38 @@ def shared_base(shared_base_pg, request):
             pass
         [(owner,)] = cursor.fetchall()
         yield SharedBaseServer(admin, owner)
+
+
+@pytest.fixture
+def online(shared_base):
+    """The base behind HTTP; ``online.route`` can be made to fail."""
+    with respx.mock(assert_all_called=False) as router:
+        shared_base.route = router.post(url__startswith=URL).mock(side_effect=shared_base.answer)
+        yield shared_base
+
+
+def client(code: str) -> HttpSharedBase:
+    return HttpSharedBase(url=URL, key="publishable", code=code)
+
+
+def capture(store: UserStore, key: str = KEY, *, seed: int = 0, title="Song", **changes) -> None:
+    """One analysed track, as the live path leaves it on disk."""
+    store.write_fingerprint(track_id=key, fingerprint=[1, 2, 3], duration_s=120.0)
+    store.write_audio_analysis(
+        **{
+            "track_id": key,
+            "embedding": np.random.default_rng(seed).normal(size=1280),
+            "tags": {"genre---rock": 0.5},
+            "provenance": {
+                "raw_title": title,
+                "raw_artist": "Artist",
+                "app_id": "Spotify.exe",
+                "captured_at": "2026-12-25T10:00:00+00:00",
+                "chromaprint_fingerprint": "AQAA",
+            },
+            "model_version": EMBEDDING_SPACE_VERSION,
+            "input_rms": 0.123,
+            "window": CaptureWindow("live", window_start_s=0.0, window_len_s=120.0),
+            **changes,
+        }
+    )

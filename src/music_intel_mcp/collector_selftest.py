@@ -28,17 +28,12 @@ import numpy as np
 from . import __version__
 from ._proc import no_window_flags
 from .chromaprint_fpcalc import compute_raw_fingerprint
-from .inference import (
-    EMBEDDING_SPACE_VERSION,
-    DiscogsEffnetOnnxModel,
-    MtgJamendoClassifier,
-    run_inference,
-)
+from .inference import EMBEDDING_SPACE_VERSION, DiscogsEffnetOnnxModel
 from .model_files import ensure_model_files, missing_model_files
 from .resources import is_packaged, loopback_helper_path, models_dir
+from .shared_base import EMBEDDING_DIMS, encode_embedding
+from .track_capture import SmallBatchEmbedder
 
-EMBEDDING_DIMS = 1280
-TAG_COUNT = 50
 _SAMPLE_RATE = 44100
 _SECONDS = 30
 
@@ -75,25 +70,23 @@ def _check_models(directory: Path, *, download: bool) -> dict[str, Any]:
 
 
 def _check_inference(pcm: np.ndarray, directory: Path) -> dict[str, Any]:
-    result = run_inference(
-        pcm,
-        sample_rate=_SAMPLE_RATE,
-        embedding_model=DiscogsEffnetOnnxModel(
-            model_path=directory / "discogs-effnet-bsdynamic-1.onnx"
-        ),
-        classifier=MtgJamendoClassifier(
-            model_path=directory / "mtg_jamendo_top50tags-discogs-effnet-1.onnx"
-        ),
-    )
-    if result.embedding.shape != (EMBEDDING_DIMS,) or not np.isfinite(result.embedding).all():
-        raise RuntimeError(f"unexpected embedding: shape {result.embedding.shape}")
-    named = [tag for tag in result.tags if not tag.startswith("label_")]
-    if len(named) != TAG_COUNT:
-        raise RuntimeError(f"{len(named)} named tags, expected {TAG_COUNT}")
+    import psutil
+
+    model = DiscogsEffnetOnnxModel(model_path=directory / "discogs-effnet-bsdynamic-1.onnx")
+    embedding, _ = SmallBatchEmbedder(model)(pcm, _SAMPLE_RATE)
+    encode_embedding(embedding)  # refuses a wrong shape and values that are not finite
+    # Friends embed a few patches at a time, the owner a whole window at once.
+    # Their vectors go into one base, so the two ways must give the same one.
+    difference = float(np.abs(embedding - model.embed(pcm, _SAMPLE_RATE)).max())
+    if difference > 1e-3:
+        raise RuntimeError(f"embedding in small batches differs by {difference}")
+    memory = psutil.Process().memory_info()
     return {
         "model_version": EMBEDDING_SPACE_VERSION,
-        "norm": round(float(np.linalg.norm(result.embedding)), 4),
-        "top_tag": max(result.tags, key=lambda tag: result.tags[tag]),
+        "dims": EMBEDDING_DIMS,
+        "norm": round(float(np.linalg.norm(embedding)), 4),
+        "batch_difference": difference,
+        "peak_memory_mb": round(getattr(memory, "peak_wset", memory.rss) / 1e6),
     }
 
 
@@ -130,6 +123,16 @@ def _check_media_session() -> dict[str, Any]:
     return {"sessions": len(list(manager.get_sessions()))}
 
 
+def _check_window() -> dict[str, Any]:
+    import tkinter
+
+    root = tkinter.Tk()
+    try:
+        return {"tk": root.tk.call("info", "patchlevel")}
+    finally:
+        root.destroy()
+
+
 def _check_tray() -> dict[str, Any]:
     import pystray
     from PIL import Image
@@ -150,6 +153,7 @@ def run_self_test(*, download_models: bool, directory: Path | None = None) -> di
         "loopback_helper": _check_loopback_helper,
         "media_session": _check_media_session,
         "tray": _check_tray,
+        "window": _check_window,
     }
     results: dict[str, dict[str, Any]] = {}
     for name, check in checks.items():

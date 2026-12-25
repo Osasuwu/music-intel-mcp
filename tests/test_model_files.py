@@ -3,14 +3,10 @@
 from __future__ import annotations
 
 import hashlib
-import json
 
 import pytest
 
-from music_intel_mcp.inference import (
-    _DISCOGS_EFFNET_DEFAULT_FILENAME,
-    _MTG_JAMENDO_DEFAULT_FILENAME,
-)
+from music_intel_mcp.inference import _DISCOGS_EFFNET_DEFAULT_FILENAME
 from music_intel_mcp.model_files import (
     MODEL_FILES,
     ModelDownloadError,
@@ -30,18 +26,11 @@ def _fetch(url, target):
     target.write_bytes(_BODIES[url])
 
 
-def test_the_pinned_set_is_what_inference_loads():
-    # Each model and the sidecar that names its outputs, under the names
-    # inference looks for; a closed set, so the literal list is the contract.
-    assert [spec.name for spec in MODEL_FILES] == [
-        _DISCOGS_EFFNET_DEFAULT_FILENAME,
-        "discogs-effnet-bsdynamic-1.json",
-        _MTG_JAMENDO_DEFAULT_FILENAME,
-        "mtg_jamendo_top50tags-discogs-effnet-1.json",
-    ]
-    for spec in MODEL_FILES:
-        assert spec.url.startswith("https://essentia.upf.edu/models/")
-        assert spec.url.endswith(f"/{spec.name}")
+def test_the_pinned_file_is_the_one_inference_loads():
+    [spec] = MODEL_FILES
+    assert spec.name == _DISCOGS_EFFNET_DEFAULT_FILENAME
+    assert spec.url.startswith("https://essentia.upf.edu/models/")
+    assert spec.url.endswith(f"/{spec.name}")
 
 
 def test_fetches_only_what_is_missing_or_wrong(tmp_path):
@@ -89,15 +78,3 @@ def test_http_fetch_refuses_an_error_page(tmp_path):
         respx.get("https://example.test/a").respond(200, content=b"model a")
         ensure_model_files(tmp_path, files=_FILES[:1])
     assert (tmp_path / "a.onnx").read_bytes() == b"model a"
-
-
-def test_labels_sidecar_is_read_from_beside_the_model(tmp_path):
-    """Why the .json files are pinned at all: without them tags lose their names."""
-    from music_intel_mcp.inference import MtgJamendoClassifier
-
-    model = tmp_path / _MTG_JAMENDO_DEFAULT_FILENAME
-    model.write_bytes(b"onnx")
-    sidecar = next(s.name for s in MODEL_FILES if s.name == model.with_suffix(".json").name)
-    (tmp_path / sidecar).write_text(json.dumps({"classes": ["genre---rock"]}), encoding="utf-8")
-
-    assert MtgJamendoClassifier(model_path=model)._labels == ["genre---rock"]
