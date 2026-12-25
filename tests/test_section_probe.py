@@ -1,4 +1,4 @@
-"""Section probe (#312): the heterogeneity index (CONTEXT.md, *Track heterogeneity*).
+"""Section probe (#312): the heterogeneity index (GLOSSARY.md, *Track heterogeneity*).
 
 Patches here stand for one track's patch embeddings on the hop-128 tiling: 5
 patches make a ~10 s block, 2 blocks a ~20 s segment. The index is the

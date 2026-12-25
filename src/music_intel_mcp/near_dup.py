@@ -28,7 +28,7 @@ from .store import AudioAnalysisRecord, UserStore, WindowGroup
 # --- AC3: fingerprint match rule --------------------------------------- #
 
 # A confirmed match must clear this many overlapping frames -- below this,
-# even a perfect BER is too little evidence to act on (CONTEXT.md: raw
+# even a perfect BER is too little evidence to act on (GLOSSARY.md: raw
 # chromaprint frames are ~1/8s each, so 240 frames is ~30s of overlap).
 FINGERPRINT_MIN_OVERLAP_FRAMES = 240
 

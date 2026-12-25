@@ -1,4 +1,4 @@
-# CONTEXT.md — music-intel-mcp domain model
+# GLOSSARY.md — music-intel-mcp domain model
 
 **Status: live, grown inline via `/grill`.** Authoritative source for terminology, invariants, and architectural decisions.
 

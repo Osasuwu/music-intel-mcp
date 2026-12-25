@@ -16,7 +16,7 @@ This is the only IFTTT-specific code; everything downstream sees source-agnostic
 ``ListenEvent``s. The bare spotify id maps straight onto ``TrackRef.spotify_id``
 so its canonical id is ``spotify:<id>``.
 
-TIMEZONE CAVEAT (flagged, not locked — see CONTEXT.md): IFTTT records the trigger
+TIMEZONE CAVEAT (flagged, not locked — see GLOSSARY.md): IFTTT records the trigger
 time as a *zone-less local wall-clock* string. V0 coerces it to UTC, which is
 wrong by the local UTC offset and will skew temporal day-part/season buckets once
 temporal roots run on real IFTTT data. It does **not** affect the honest-empty V0

@@ -496,7 +496,7 @@ def _cmd_import_account(args: argparse.Namespace) -> int:
 
     # Artist-level MBID coverage (#102), same report-only/never-persisted discipline.
     # No measured baseline exists for this number yet (unlike the track-level
-    # figure) — see CONTEXT.md and the artist_identity module docstring.
+    # figure) — see GLOSSARY.md and the artist_identity module docstring.
     artist_resolver = _build_artist_resolver(args)
     artists = [*library.followed_artists, *library.banned_artists]
     artist_report = artist_resolver.resolve_all(artists, library.marquee)
@@ -504,7 +504,7 @@ def _cmd_import_account(args: argparse.Namespace) -> int:
     print(
         f"  artist MBID coverage (report-only, over {artist_report.n_unique} unique "
         f"followed+banned+Marquee artists): {artist_report.mbid_coverage:.2f} "
-        f"({ac['mbid']}/{artist_report.n_unique}) — no measured baseline yet, see CONTEXT.md"
+        f"({ac['mbid']}/{artist_report.n_unique}) — no measured baseline yet, see GLOSSARY.md"
     )
     return 0
 

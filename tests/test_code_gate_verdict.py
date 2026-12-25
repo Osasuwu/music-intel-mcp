@@ -71,10 +71,10 @@ def test_cosmetic_paths(path):
         "docs/COLLECTOR_SETUP.md",
         "docs/notes.txt",
         "docs/diagram.svg",
-        # Root .md: AGENTS/CONTEXT/INVARIANTS are code (affect domain/behavior)
+        # Root .md: AGENTS/GLOSSARY/INVARIANTS are code (affect domain/behavior)
         "AGENTS.md",
         "INVARIANTS.md",
-        "CONTEXT.md",
+        "GLOSSARY.md",
         "CLAUDE.md",  # behaviour-carrying markdown is reviewed by path
         "SOUL.md",
         # docs/domain/ is cosmetic only for markdown and raster images

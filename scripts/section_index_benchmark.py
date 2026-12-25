@@ -192,7 +192,7 @@ def permutation_p(blocks: np.ndarray, rng: np.random.Generator, n_perm: int) -> 
 # --------------------------------------------------------------------------
 
 PENALTY = 2.0
-MIN_SECTION_BLOCKS = 2  # a section is at least ~20 s, as in CONTEXT.md
+MIN_SECTION_BLOCKS = 2  # a section is at least ~20 s, as in GLOSSARY.md
 _PHI_GRID = np.round(np.arange(0, 0.91, 0.05), 2)
 
 

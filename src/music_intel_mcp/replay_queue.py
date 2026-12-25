@@ -15,7 +15,7 @@ history: ``artist`` (``TrackRef.artist``) and a **release-year proxy** — the
 year of the canonical key's *earliest* valid play. No release-year field
 exists anywhere in the schema (``TrackRef``/``PlayContext``/``ListenEvent``/
 ``TrackMetadataRecord``), and fetching one is out of scope for a pure
-selection-logic issue; per CONTEXT.md's "proxy outputs are labelled"
+selection-logic issue; per GLOSSARY.md's "proxy outputs are labelled"
 invariant this is an explicitly-documented proxy, not real metadata.
 """
 

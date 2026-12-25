@@ -11,7 +11,7 @@ models.ArtistRef` (or bare Marquee name) up that waterfall::
     uri -> MBID via the MB dump (artist/url/l_artist_url join)   -> done
     name only, no measured-precision name-match rung available  -> unresolved
 
-Two CONTEXT.md invariants carried over from the track waterfall:
+Two GLOSSARY.md invariants carried over from the track waterfall:
 
 - **Transparent rejection** — an artist that cannot reach an MBID is *flagged
   and counted*, never silently dropped. :class:`ArtistResolutionReport` records
@@ -36,7 +36,7 @@ The MusicBrainz dump lives OUTSIDE the repo (env-pointed), same as the track
 index; tests use the in-memory index and a tiny synthetic TSV — never the live
 dump or any API. No MusicBrainz dump was present in the environment this
 module was built in, so unlike the track-level ISRC->MBID join (measured at
-55.3% coverage on a July-2026 dump build — see CONTEXT.md), this module's
+55.3% coverage on a July-2026 dump build — see GLOSSARY.md), this module's
 artist-level coverage has **no measured number of its own**; live measurement
 is deferred to a follow-up issue once a dump is available.
 """

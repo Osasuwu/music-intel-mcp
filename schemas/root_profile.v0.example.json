@@ -1,5 +1,5 @@
 {
-  "_comment": "Canonical example of RootProfile v0. Illustrative values — not a real snapshot. Tests assert structure against this shape; see CONTEXT.md and the schema decision in memory.",
+  "_comment": "Canonical example of RootProfile v0. Illustrative values — not a real snapshot. Tests assert structure against this shape; see GLOSSARY.md and the schema decision in memory.",
 
   "schema_version": "v0",
   "model_maturity": "proxy",

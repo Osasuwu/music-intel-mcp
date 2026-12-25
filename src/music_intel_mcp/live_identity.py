@@ -17,7 +17,7 @@ distinct recordings never collapse into one key — see :func:`normalize_track_n
 Provenance (AC5): every resolution is paired with a :class:`ProvenanceSidecar`
 (raw title/artist, source app id, capture timestamp, chromaprint fingerprint) so
 a future identity-strategy change is a re-mapping job over the sidecars, never
-a re-listen (CONTEXT.md invariant this issue adds).
+a re-listen (GLOSSARY.md invariant this issue adds).
 
 Negative caching (AC6): a MusicBrainz-name-search or AcoustID miss is cached for
 :data:`NEGATIVE_CACHE_TTL_DAYS` (~30 days). This is a deliberate, scoped revision
@@ -395,7 +395,7 @@ class LiveNegativeCache:
 class ProvenanceSidecar(BaseModel):
     """Raw capture metadata stored alongside every live-capture embedding.
 
-    Reversibility (CONTEXT.md invariant this issue adds): a future change to
+    Reversibility (GLOSSARY.md invariant this issue adds): a future change to
     the identity strategy becomes a re-mapping job over these sidecars — no
     re-listening to the source audio required."""
 

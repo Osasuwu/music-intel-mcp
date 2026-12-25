@@ -11,7 +11,7 @@ waterfall::
     isrc -> MBID via the MB dump      -> done
     spotify_id -> ISRC (Spotify) -> MBID via the MB dump
 
-Two CONTEXT.md invariants hold here:
+Two GLOSSARY.md invariants hold here:
 
 - **Transparent rejection** — a track that cannot reach an MBID is *flagged and
   counted*, never silently dropped. :class:`ResolutionReport` records the level

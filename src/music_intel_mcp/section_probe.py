@@ -3,7 +3,7 @@
 The design is fixed in ``docs/domain/multi-user-pilot.md`` § *Window gate —
 decided by the section probe*. This module holds the parts that need no stage
 to exist yet: where the probe's data live (so ``purge`` can guard them) and the
-**heterogeneity index** (``CONTEXT.md`` → *Track heterogeneity*), which H3 and
+**heterogeneity index** (``GLOSSARY.md`` → *Track heterogeneity*), which H3 and
 criterion 4 of the decision rule run on.
 
 The index asks one question of a track: do two parts of it differ by more than
@@ -58,7 +58,7 @@ BLOCK_PATCHES = 5
 blocks of about 10 s (5 patches)")."""
 
 SEGMENT_BLOCKS = 2
-"""Blocks per segment: a segment is ~20 s (CONTEXT.md, *Track heterogeneity*).
+"""Blocks per segment: a segment is ~20 s (GLOSSARY.md, *Track heterogeneity*).
 It is also the shortest section."""
 
 SECTION_PENALTY = 2.0
