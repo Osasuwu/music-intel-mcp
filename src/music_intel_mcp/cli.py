@@ -1069,20 +1069,20 @@ def _cmd_spotify_login(args: argparse.Namespace) -> int:
         return 2
 
     auth.exchange_code(code=code, redirect_uri=redirect_uri, code_verifier=verifier)
-    # The code is spent, so the token is kept on every path but one: when it
-    # is the account the other login already holds (#361).
+    # Nothing replaces a saved login before its account is known (#361): a
+    # login made in the wrong browser would take the other account's place.
     try:
         account = fetch_current_user_id(access_token=auth.access_token)
     except httpx.HTTPError as exc:
-        os.replace(auth.token_path, store.root / own_name)
+        auth.token_path.unlink()
         if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
             print(
-                "token saved, but Spotify refuses this app for the account (403): add its name "
-                "and email in the Spotify developer dashboard, the app's User Management tab. "
-                "No second login is needed."
+                "error: Spotify refuses this app for the account (403) — nothing saved; add its "
+                "name and email in the Spotify developer dashboard, the app's User Management "
+                "tab, then run this again"
             )
         else:
-            print(f"token saved, but the account could not be read: {type(exc).__name__}: {exc}")
+            print(f"error: account not read, nothing saved: {type(exc).__name__}: {exc}")
         return 4
     if other.is_authorized():
         try:
@@ -1563,12 +1563,17 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
     from .nowplaying import _app_stem
     from .replay_control import WindowsKeepAwake
     from .replay_guards import ReplayOwnTracks, WindowsToastNotifier, build_replay_guards
-    from .replay_presence import announce_replay
+    from .replay_presence import announce_replay, running_replay_browser
     from .replay_spotify import SpotifyReplayDriver, run_spotify_replay
 
+    # The exe and the AUMID reduce to the same app stem, so the exe serves.
+    browser_app_id = args.browser_app_id or args.browser_exe
     notifier = WindowsToastNotifier()
     own_tracks = ReplayOwnTracks()  # one log: the driver notes, the SMTC yield reads (#310)
-    announce_replay(store.root, browser_stem=_app_stem(args.browser_app_id))
+    if running_replay_browser(store.root) is not None:
+        print("replay-capture-spotify: another replay already runs over this data root")
+        return 3
+    announce_replay(store.root, browser_stem=_app_stem(browser_app_id))
     print(f"replay-capture-spotify: {len(queue)} tracks queued (browser pid {browser_pid})")
     results = run_spotify_replay(
         queue=queue,
@@ -1582,7 +1587,7 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
         guards=build_replay_guards(
             store,
-            browser_app_id=args.browser_app_id,
+            browser_app_id=browser_app_id,
             notifier=notifier,
             own_tracks=own_tracks,
             quiet_resume_s=args.quiet_resume,
@@ -2625,8 +2630,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay_capture_spotify.add_argument(
         "--browser-app-id",
         dest="browser_app_id",
-        default="Chrome",
-        help="SMTC app id of the replay browser, for the #280 guards (default: Chrome)",
+        default=None,
+        help="SMTC app id of the replay browser, for the guards (#280) and the live "
+        "collector, which skips it (#361); default: --browser-exe",
     )
     p_replay_capture_spotify.add_argument(
         "--resume",

@@ -3,10 +3,12 @@ collector skips it and takes the track playing in another app."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
 import types
+from pathlib import Path
 
 import pytest
 
@@ -105,6 +107,24 @@ def test_the_collector_takes_the_listeners_track_while_a_replay_runs(
     assert not (tmp_path / "smtc_drops.jsonl").exists()  # skipped, not a rejected tab
 
 
+def test_one_capture_takes_the_listeners_track_while_a_replay_runs(
+    tmp_path, monkeypatch, both_playing, capsys
+):
+    # capture-spike names the app it cannot find a process for, and stops.
+    monkeypatch.setattr(cli, "_build_live_resolver", lambda args: both_playing)
+    monkeypatch.setattr(nowplaying, "_process_id_for_app", lambda app_id: None)
+    announce_replay(tmp_path, browser_stem="chrome")
+
+    assert cli.main(["capture-spike", "--data-dir", str(tmp_path)]) == 1
+    assert "'MSEdge'" in capsys.readouterr().out
+
+
+def test_a_run_file_read_while_it_is_being_written_names_no_replay(tmp_path):
+    (tmp_path / "replay_run.json").write_text('{"pid": 12')
+
+    assert running_replay_browser(tmp_path) is None
+
+
 def test_a_replay_that_was_killed_no_longer_hides_its_browser(tmp_path):
     code = (
         "import sys, pathlib; from music_intel_mcp.replay_presence import announce_replay; "
@@ -116,6 +136,9 @@ def test_a_replay_that_was_killed_no_longer_hides_its_browser(tmp_path):
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
+        # The child does not get pytest's `pythonpath`: without this it would
+        # run whichever checkout is installed.
+        env={**os.environ, "PYTHONPATH": str(Path(cli.__file__).resolve().parents[1])},
     )
     try:
         assert replay.stdout.readline().strip() == "up"

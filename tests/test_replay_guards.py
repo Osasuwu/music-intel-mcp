@@ -8,10 +8,12 @@ notifier. The Windows readers are thin and are checked against a live session
 
 from __future__ import annotations
 
+import contextlib
 import json
 
 import pytest
 
+from music_intel_mcp import replay_guards
 from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_guards import (
     QUIET_RESUME_S,
@@ -23,6 +25,7 @@ from music_intel_mcp.replay_guards import (
     ReplayOwnTracks,
     SmtcSessionView,
     SmtcYield,
+    build_replay_guards,
     replay_guard_journal_path,
     toast_xml,
 )
@@ -416,6 +419,25 @@ def test_without_an_smtc_yield_only_the_audibility_check_pauses(tmp_path):
         ("audibility", True),
         ("audibility", False),
     ]
+
+
+@pytest.mark.parametrize(("yields", "signal"), [(True, "pause"), (False, "continue")])
+def test_the_production_guards_leave_the_yield_out_when_asked(
+    tmp_path, monkeypatch, yields, signal
+):
+    monkeypatch.setattr(replay_guards, "_import_core_audio", lambda: None)
+    monkeypatch.setattr(replay_guards, "com_thread_scope", contextlib.nullcontext)
+    monkeypatch.setattr(replay_guards, "read_default_endpoint", lambda: _endpoint(muted=True))
+    monkeypatch.setattr(
+        replay_guards, "read_smtc_sessions", lambda: [SmtcSessionView("Spotify.exe", True)]
+    )
+    monkeypatch.setattr(replay_guards, "read_render_peaks", lambda: {"spotify": 0.5})
+
+    guards = build_replay_guards(
+        UserStore(tmp_path), browser_app_id="Chrome", yield_to_listening=yields
+    )
+
+    assert guards() == signal
 
 
 def test_failed_audibility_wins_without_reading_smtc(tmp_path):

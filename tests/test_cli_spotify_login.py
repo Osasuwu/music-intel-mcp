@@ -148,15 +148,19 @@ def test_one_account_cannot_hold_both_logins(tmp_path, monkeypatch, capsys, flag
     assert "nothing saved" in capsys.readouterr().out
 
 
-def test_a_login_the_app_does_not_allow_says_where_to_add_the_account(
-    tmp_path, monkeypatch, capsys
+@pytest.mark.parametrize(("status", "says"), [(403, "User Management"), (503, "account not read")])
+def test_a_login_whose_account_spotify_does_not_name_replaces_nothing(
+    tmp_path, monkeypatch, capsys, status, says
 ):
-    rc = _login(tmp_path, monkeypatch, "--replay", me={"new": httpx.Response(403)})
+    # #361: the replay account's login, made without --replay, must not take
+    # the place of the owner's.
+    (tmp_path / "spotify_user_token.json").write_text(json.dumps({"access_token": "owners"}))
+
+    rc = _login(tmp_path, monkeypatch, me={"new": httpx.Response(status)})
 
     assert rc == 4
-    assert "User Management" in capsys.readouterr().out
-    # It works once the account is added, with no second login.
-    assert _saved(tmp_path) == {"spotify_replay_token.json": "new"}
+    assert says in capsys.readouterr().out
+    assert _saved(tmp_path) == {"spotify_user_token.json": "owners"}
 
 
 def test_a_login_that_cannot_be_compared_with_the_other_says_so(tmp_path, monkeypatch, capsys):

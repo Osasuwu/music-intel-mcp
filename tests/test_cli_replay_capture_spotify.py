@@ -169,7 +169,12 @@ def test_a_browser_without_a_known_device_name_needs_one(tmp_path, monkeypatch, 
 
 
 def _run_to_the_replay(
-    tmp_path, monkeypatch, extra: list[str], *, browser: tuple[str, ...] = ("--browser-pid", "4242")
+    tmp_path,
+    monkeypatch,
+    extra: list[str],
+    *,
+    browser: tuple[str, ...] = ("--browser-pid", "4242"),
+    rc: int = 0,
 ) -> dict:
     """Run the command up to the replay loop with every Windows and model
     piece faked; return the keyword arguments the driver, the guards and the
@@ -217,9 +222,8 @@ def _run_to_the_replay(
             )
         )
         play = router.put(_PLAY_URL).mock(return_value=httpx.Response(204))
-        rc = main([*_argv(tmp_path), *browser, *extra])
+        assert main([*_argv(tmp_path), *browser, *extra]) == rc
 
-    assert rc == 0
     assert not play.called
     seen["bearer"] = me.calls.last.request.headers["Authorization"]
     return seen
@@ -245,10 +249,31 @@ def test_only_an_account_of_its_own_replays_beside_the_listener(
     assert seen["bearer"] == bearer
 
 
-def test_the_replay_names_its_browser_to_the_collector_before_it_plays(tmp_path, monkeypatch):
-    seen = _run_to_the_replay(tmp_path, monkeypatch, ["--browser-app-id", "MSEdge.UserData.P2"])
+@pytest.mark.parametrize(
+    ("flags", "stem"),
+    [
+        ([], "chrome"),
+        (["--browser-exe", "msedge.exe"], "msedge"),
+        (["--browser-app-id", "Brave.UserData.P2"], "brave"),
+    ],
+)
+def test_the_replay_names_its_browser_to_the_collector_before_it_plays(
+    tmp_path, monkeypatch, flags, stem
+):
+    seen = _run_to_the_replay(tmp_path, monkeypatch, flags)
 
-    assert seen["skipped_browser"] == "msedge"
+    assert seen["skipped_browser"] == stem
+
+
+def test_a_second_replay_over_one_data_root_is_refused(tmp_path, monkeypatch, capsys):
+    import music_intel_mcp.replay_presence as presence_mod
+
+    monkeypatch.setattr(presence_mod, "running_replay_browser", lambda root: "chrome")
+
+    seen = _run_to_the_replay(tmp_path, monkeypatch, [], rc=3)
+
+    assert "skipped_browser" not in seen  # it never got to the replay loop
+    assert "another replay already runs" in capsys.readouterr().out
 
 
 def test_an_account_of_its_own_needs_its_own_login(tmp_path, monkeypatch, capsys):
