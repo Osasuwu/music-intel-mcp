@@ -10,8 +10,13 @@ import numpy as np
 import pytest
 
 from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
-from music_intel_mcp.shared_base import encode_embedding, encode_fingerprint
-from music_intel_mcp.shared_base_owner import CODE_ALPHABET, CODE_LENGTH, code_hash, new_code
+from music_intel_mcp.shared_base import (
+    CODE_ALPHABET,
+    CODE_LENGTH,
+    encode_embedding,
+    encode_fingerprint,
+)
+from music_intel_mcp.shared_base_owner import code_hash, new_code
 
 psycopg = pytest.importorskip("psycopg")
 
