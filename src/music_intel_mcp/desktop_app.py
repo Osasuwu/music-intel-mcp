@@ -168,7 +168,7 @@ def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) ->
             on_result=on_result,
             on_error=on_error,
         )
-    except Exception as exc:  # keep the tray alive to show the fatal error
+    except Exception as exc:  # noqa: BLE001 -- the tray stays alive to show it
         status.set(f"stopped: fatal error ({exc})")
 
 

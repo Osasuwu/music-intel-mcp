@@ -311,7 +311,8 @@ def test_run_live_capture_spike_writes_raw_fingerprint_sidecar(tmp_path) -> None
 
 def test_run_live_capture_spike_raw_fingerprint_failure_is_non_fatal(tmp_path) -> None:
     """Mirrors the existing compressed-fingerprint fallback (fpcalc missing
-    must not kill capture): a raw-fingerprint failure just skips the sidecar."""
+    must not kill capture): a raw-fingerprint failure just skips the sidecar,
+    and the journal entry says why."""
 
     def _failing_raw_fingerprint_fn(pcm, sample_rate):
         raise RuntimeError("fpcalc not found")
@@ -333,10 +334,13 @@ def test_run_live_capture_spike_raw_fingerprint_failure_is_non_fatal(tmp_path) -
         store=store,
         fingerprint_fn=_fake_fingerprint_fn([]),
         raw_fingerprint_fn=_failing_raw_fingerprint_fn,
+        journal_path=live_capture_journal_path(store),
     )
 
     assert result is not None
     assert store.read_fingerprint("mbid:M-1") is None
+    [entry] = _journal(store)
+    assert entry["fingerprint_error"] == "RuntimeError: fpcalc not found"
 
 
 def test_run_live_capture_spike_skips_raw_fingerprint_when_already_analyzed(tmp_path) -> None:
@@ -712,7 +716,7 @@ def test_run_live_capture_spike_does_not_re_alias_already_aliased_youtube_id(tmp
 # --- #326: capture-time aliases + accepted-capture journal ------------------- #
 
 
-def _capture(store, resolver, *, title="Song", artist="Artist", capture=None):
+def _capture(store, resolver, *, title="Song", artist="Artist", capture=None, **fpcalc):
     return run_live_capture_spike(
         duration_s=0.05,
         now_playing_source=InMemoryNowPlayingSource(
@@ -723,8 +727,8 @@ def _capture(store, resolver, *, title="Song", artist="Artist", capture=None):
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=store,
-        fingerprint_fn=_fake_fingerprint_fn([]),
         journal_path=live_capture_journal_path(store),
+        **{"fingerprint_fn": _fake_fingerprint_fn([]), **fpcalc},
     )
 
 
@@ -886,6 +890,60 @@ def test_rung_error_capture_is_kept_and_error_journaled(tmp_path) -> None:
     [entry] = _journal(store)
     assert (entry["outcome"], entry["level"]) == ("accepted", "name")
     assert entry["rung_errors"] == ["spotify_search: TimeoutError"]
+
+
+def _failing_fpcalc(message):
+    def fingerprint(pcm, sample_rate):
+        raise RuntimeError(message)
+
+    return fingerprint
+
+
+def test_a_failed_fingerprint_is_journaled_whatever_became_of_the_capture(tmp_path) -> None:
+    """Without the reason, a collector that has no fpcalc looks like one whose
+    tracks AcoustID does not know. Replay entries carry the same field."""
+    store = UserStore(root=tmp_path)
+    broken = {
+        "fingerprint_fn": _failing_fpcalc("no fpcalc"),
+        "raw_fingerprint_fn": _failing_fpcalc("no fpcalc"),
+    }
+    quiet = _ScriptedCapture(_tone_frame(800, amplitude=0.0001))
+    cut_off = _ScriptedCapture(_tone_frame(400, amplitude=0.5))
+
+    for capture in (None, None, quiet, cut_off):
+        _capture(store, LiveIdentityResolver(), capture=capture, **broken)
+
+    entries = _journal(store)
+    assert [(e["outcome"], e["reason"].split()[0]) for e in entries] == [
+        ("accepted", "analysed"),
+        ("accepted", "already"),
+        ("silent", "rms"),
+        ("short", "captured"),
+    ]
+    assert [e["fingerprint_error"] for e in entries] == ["RuntimeError: no fpcalc"] * 4
+
+
+def test_two_different_fingerprint_failures_are_both_journaled(tmp_path) -> None:
+    store = UserStore(root=tmp_path)
+
+    _capture(
+        store,
+        LiveIdentityResolver(),
+        fingerprint_fn=_failing_fpcalc("timed out"),
+        raw_fingerprint_fn=_failing_fpcalc("exited 2"),
+    )
+
+    [entry] = _journal(store)
+    assert entry["fingerprint_error"] == "RuntimeError: timed out; RuntimeError: exited 2"
+
+
+def test_a_capture_with_both_fingerprints_journals_no_error(tmp_path) -> None:
+    store = UserStore(root=tmp_path)
+
+    _capture(store, LiveIdentityResolver(), raw_fingerprint_fn=lambda pcm, rate: ([1], 0.05))
+
+    [entry] = _journal(store)
+    assert entry["fingerprint_error"] is None
 
 
 def test_history_rung_capture_also_aliases_the_youtube_history_id(tmp_path) -> None:

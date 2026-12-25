@@ -127,7 +127,9 @@ class LiveCaptureJournalEntry(ReplayJournalEntry):
     raw media-session strings and the rung that keyed it, so a later link
     step or a debugger can see why a record carries the key it does.
     ``rung_errors`` holds ``"<rung>: <ExceptionType>"`` only, never the
-    message (an AcoustID error URL carries the API key)."""
+    message (an AcoustID error URL carries the API key).
+    ``fingerprint_error`` is set when ``fpcalc`` failed: the AcoustID rung was
+    skipped, or an analysed track has no fingerprint sidecar."""
 
     raw_title: str
     raw_artist: str
@@ -144,6 +146,7 @@ def _journal_live_capture(
     raw_title: str,
     raw_artist: str,
     identity: LiveResolvedIdentity,
+    fingerprint_error: str | None,
     now: Callable[[], datetime],
 ) -> None:
     if journal_path is None:
@@ -157,6 +160,7 @@ def _journal_live_capture(
             started_at=ts,
             ended_at=ts,
             reason=reason,
+            fingerprint_error=fingerprint_error,
             raw_title=raw_title,
             raw_artist=raw_artist,
             level=identity.level,
@@ -195,7 +199,8 @@ def run_live_capture_spike(
     Fingerprinting failure (``fpcalc`` missing, subprocess error, ...) is not
     fatal — the AcoustID rung is simply skipped and the waterfall falls
     through to the string chain, per this project's fragmentation-over-
-    false-merge bias (AC3)."""
+    false-merge bias (AC3). The error goes on the pass's journal entry as
+    ``fingerprint_error``, as in replay."""
     now_playing = now_playing_source.current()
     if now_playing is None:
         return None
@@ -213,11 +218,12 @@ def run_live_capture_spike(
     pcm = sink.read_all()
 
     fingerprint: str | None = None
+    fingerprint_error: str | None = None
     fp_duration_s = sink.duration_s
     try:
         fingerprint, fp_duration_s = fingerprint_fn(pcm, sink.sample_rate)
-    except Exception:
-        fingerprint = None
+    except Exception as exc:  # noqa: BLE001 -- journaled as fingerprint_error
+        fingerprint_error = f"{type(exc).__name__}: {exc}"
 
     identity = live_identity_resolver.resolve(
         title=now_playing.title,
@@ -272,6 +278,7 @@ def run_live_capture_spike(
             raw_title=now_playing.title,
             raw_artist=now_playing.artist,
             identity=identity,
+            fingerprint_error=fingerprint_error,
             now=now,
         )
         return LiveCaptureResult(
@@ -287,6 +294,7 @@ def run_live_capture_spike(
             raw_title=now_playing.title,
             raw_artist=now_playing.artist,
             identity=identity,
+            fingerprint_error=fingerprint_error,
             now=now,
         )
         return LiveCaptureResult(
@@ -365,6 +373,7 @@ def run_live_capture_spike(
             raw_title=now_playing.title,
             raw_artist=now_playing.artist,
             identity=identity,
+            fingerprint_error=fingerprint_error,
             now=now,
         )
         return LiveCaptureResult(
@@ -388,8 +397,12 @@ def run_live_capture_spike(
         store.write_fingerprint(
             track_id=track_id, fingerprint=raw_fingerprint, duration_s=raw_fp_duration_s
         )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 -- journaled as fingerprint_error
+        raw_error = f"{type(exc).__name__}: {exc}"
+        if fingerprint_error is None:
+            fingerprint_error = raw_error
+        elif raw_error != fingerprint_error:
+            fingerprint_error = f"{fingerprint_error}; {raw_error}"
 
     provenance = ProvenanceSidecar(
         raw_title=now_playing.title,
@@ -420,6 +433,7 @@ def run_live_capture_spike(
         raw_title=now_playing.title,
         raw_artist=now_playing.artist,
         identity=identity,
+        fingerprint_error=fingerprint_error,
         now=now,
     )
 

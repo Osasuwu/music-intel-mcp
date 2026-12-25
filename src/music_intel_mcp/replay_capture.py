@@ -174,7 +174,7 @@ class ReplayJournalEntry(BaseModel):
     ended_at: str
     reason: str | None = None
     capture_route: str | None = None  # #276: set on ``ok`` entries only
-    fingerprint_error: str | None = None  # #270: an ``ok`` capture whose fpcalc failed
+    fingerprint_error: str | None = None  # #270: the capture was kept, fpcalc failed
 
 
 class ReplayLedgerEntry(BaseModel):
@@ -570,7 +570,7 @@ def run_replay_capture(
             return done
 
         _pause()
-    except Exception as exc:  # #279 AC4: never escapes the run; BaseException does
+    except Exception as exc:  # noqa: BLE001 -- journaled; #279 AC4: never escapes the run
         return _finish("error", reason=f"{type(exc).__name__}: {exc}")
     finally:
         if playing and not paused:
@@ -619,7 +619,7 @@ def run_replay_capture(
             store.write_fingerprint(
                 track_id=track_id, fingerprint=raw_fingerprint, duration_s=fp_duration_s
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- journaled on the ok entry
             fingerprint_error = f"{type(exc).__name__}: {exc}"
         # #276 AC5: exactly one window-probe line per accepted capture, written
         # here rather than by a rider (decision (a), 16.11). Same buffer, and the
@@ -645,7 +645,7 @@ def run_replay_capture(
                 embedding=inference.embedding,
                 tags=inference.tags,
             )
-    except Exception as exc:  # #279 AC4: a post-capture failure is this track's error
+    except Exception as exc:  # noqa: BLE001 -- journaled as this track's error (#279 AC4)
         return _finish("error", reason=f"{type(exc).__name__}: {exc}")
     return _finish(
         "ok", reason=None, analysis_path=analysis_path, fingerprint_error=fingerprint_error

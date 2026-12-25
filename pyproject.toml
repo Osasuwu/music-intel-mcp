@@ -164,11 +164,16 @@ target-version = "py311"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "W", "UP", "B", "SIM"]
+# BLE001: an `except Exception` must re-raise, log the traceback, or say in its
+# `noqa` where the error goes; one that only passes or continues also trips S110/S112.
+select = ["E", "F", "I", "W", "UP", "B", "SIM", "BLE", "S110", "S112"]
 
 [tool.ruff.lint.per-file-ignores]
-# Kept byte-identical to Osasuwu/jarvis's copy (jarvis#1981 AC4), whose lint does not select SIM.
-".github/scripts/github_client.py" = ["SIM108"]
+# Kept byte-identical to Osasuwu/jarvis's copy (jarvis#1981 AC4), whose lint selects neither.
+".github/scripts/github_client.py" = ["SIM108", "BLE001"]
+# Gate machinery (docs/ci-gates.md): any edit, a `noqa` included, needs an admin merge. Its two
+# broad handlers keep the verdict red (a crash is `verdict-error`) or the summary readable.
+".github/scripts/code_gate_verdict.py" = ["BLE001"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["music_intel_mcp"]
