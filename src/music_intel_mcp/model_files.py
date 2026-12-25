@@ -46,7 +46,7 @@ MODEL_FILES: tuple[ModelFile, ...] = (
     ModelFile(
         "discogs-effnet-bsdynamic-1.onnx",
         f"{_EFFNET_URL}/discogs-effnet-bsdynamic-1.onnx",
-        "0" * 64,
+        "a280825b334797cf677939db8cd5762c0392aedd0ca6415dbc1cd083f045e43c",
     ),
     ModelFile(
         "discogs-effnet-bsdynamic-1.json",

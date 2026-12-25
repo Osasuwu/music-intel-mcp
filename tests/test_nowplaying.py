@@ -498,3 +498,16 @@ def test_select_now_playing_reports_an_outage_rejection_once_but_keeps_retrying(
 
     assert search.calls == 3
     assert len(drops) == 1
+
+
+def test_await_drains_an_operation_that_is_not_a_coroutine():
+    """A WinRT operation is awaitable but not a coroutine; before Python 3.14
+    ``asyncio.run`` refuses it, and the tray reported no track at all."""
+    from music_intel_mcp.nowplaying import _await
+
+    class Operation:
+        def __await__(self):
+            yield
+            return "manager"
+
+    assert _await(Operation()) == "manager"

@@ -44,6 +44,15 @@ jobs:
           cache: pip
           cache-dependency-path: packaging/requirements.lock
 
+      - name: TEMPORARY model hashes
+        run: |
+          $b = "https://essentia.upf.edu/models"
+          foreach ($u in "$b/feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.onnx", "$b/feature-extractors/discogs-effnet/discogs-effnet-bsdynamic-1.json", "$b/classification-heads/mtg_jamendo_top50tags/mtg_jamendo_top50tags-discogs-effnet-1.onnx", "$b/classification-heads/mtg_jamendo_top50tags/mtg_jamendo_top50tags-discogs-effnet-1.json") {
+            Invoke-WebRequest -Uri $u -OutFile m.bin
+            "HASH $((Get-FileHash m.bin -Algorithm SHA256).Hash.ToLower()) $((Get-Item m.bin).Length) $u"
+            if ($u.EndsWith(".json")) { Get-Content -Raw m.bin }
+          }
+
       - name: Inno Setup
         run: |
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
