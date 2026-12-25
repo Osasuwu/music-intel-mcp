@@ -10,22 +10,27 @@ import time
 from pathlib import Path
 
 import httpx
+import pytest
 import respx
 
 from music_intel_mcp.cli import main
 from music_intel_mcp.models import TrackRef
+from music_intel_mcp.replay_presence import running_replay_browser
 from music_intel_mcp.replay_queue import write_replay_queue_file
 from music_intel_mcp.store import UserStore
 
 _BEARER = "opaque-bearer-fixture"
+_REPLAY_BEARER = "replay-bearer-fixture"
 _PLAY_URL = "https://api.spotify.com/v1/me/player/play"
 
 
-def _write_token(data_dir: Path) -> None:
-    (data_dir / "spotify_user_token.json").write_text(
+def _write_token(
+    data_dir: Path, name: str = "spotify_user_token.json", bearer: str = _BEARER
+) -> None:
+    (data_dir / name).write_text(
         json.dumps(
             {
-                "access_token": _BEARER,
+                "access_token": bearer,
                 "refresh_token": "refresh-fixture",
                 "expires_at": time.time() + 3600,
                 "token_type": "Bearer",
@@ -185,8 +190,12 @@ def _run_to_the_replay(
         seen["guards"] = kw
         return object()
 
+    def replay(**kw):
+        seen["skipped_browser"] = running_replay_browser(tmp_path)
+        return []
+
     monkeypatch.setattr(spotify_mod, "SpotifyReplayDriver", driver)
-    monkeypatch.setattr(spotify_mod, "run_spotify_replay", lambda **kw: [])
+    monkeypatch.setattr(spotify_mod, "run_spotify_replay", replay)
     monkeypatch.setattr(guards_mod, "build_replay_guards", guards)
     monkeypatch.setattr(guards_mod, "WindowsToastNotifier", lambda: None)
     monkeypatch.setattr(
@@ -199,7 +208,7 @@ def _run_to_the_replay(
     _setup(tmp_path)
 
     with respx.mock(assert_all_called=False) as router:
-        router.get("https://api.spotify.com/v1/me").mock(
+        me = router.get("https://api.spotify.com/v1/me").mock(
             return_value=httpx.Response(200, json={"id": "replay-bot"})
         )
         router.get("https://api.spotify.com/v1/me/player/devices").mock(
@@ -212,7 +221,49 @@ def _run_to_the_replay(
 
     assert rc == 0
     assert not play.called
+    seen["bearer"] = me.calls.last.request.headers["Authorization"]
     return seen
+
+
+@pytest.mark.parametrize(
+    ("flags", "yields", "bearer"),
+    [
+        ([], True, "Bearer opaque-bearer-fixture"),
+        (["--dedicated-account"], False, "Bearer replay-bearer-fixture"),
+    ],
+)
+def test_only_an_account_of_its_own_replays_beside_the_listener(
+    tmp_path, monkeypatch, flags, yields, bearer
+):
+    # #361: both logins are on disk; the flag alone picks the account and
+    # whether the listener's music pauses the replay.
+    _write_token(tmp_path, "spotify_replay_token.json", _REPLAY_BEARER)
+
+    seen = _run_to_the_replay(tmp_path, monkeypatch, flags)
+
+    assert seen["guards"]["yield_to_listening"] is yields
+    assert seen["bearer"] == bearer
+
+
+def test_the_replay_names_its_browser_to_the_collector_before_it_plays(tmp_path, monkeypatch):
+    seen = _run_to_the_replay(tmp_path, monkeypatch, ["--browser-app-id", "MSEdge.UserData.P2"])
+
+    assert seen["skipped_browser"] == "msedge"
+
+
+def test_an_account_of_its_own_needs_its_own_login(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("SPOTIFY_CLIENT_ID", "client123")
+    _setup(tmp_path)  # only the owner's login is there
+
+    with respx.mock(assert_all_called=False) as router:
+        me = router.get("https://api.spotify.com/v1/me").mock(
+            return_value=httpx.Response(200, json={"id": "replay-bot"})
+        )
+        rc = main([*_argv(tmp_path), "--dedicated-account"])
+
+    assert rc == 2
+    assert not me.called
+    assert "spotify-login --replay" in capsys.readouterr().out
 
 
 def test_the_quiet_resume_flag_reaches_the_account_and_the_guards(tmp_path, monkeypatch):

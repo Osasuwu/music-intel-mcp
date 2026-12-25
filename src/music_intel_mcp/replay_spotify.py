@@ -149,8 +149,9 @@ class PlaybackClient(Protocol):
 
 class AccountYield:
     """Whether someone other than the replay is using the playback account
-    (#325): the run shares the owner's Spotify account, and the owner's own
-    listening always wins.
+    (#325). On an account the run shares with its owner, the owner's own
+    listening always wins; on a dedicated one (#361), another player on it
+    would stop the replay's track.
 
     :meth:`refresh` reads the playback state and sets :attr:`reason` (None
     when the account is quiet): playing on another device or with no device

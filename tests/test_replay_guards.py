@@ -406,6 +406,18 @@ def test_smtc_yield_pauses_when_audibility_passes(tmp_path):
     assert [entry["passed"] for entry in smtc_lines] == [False, True]
 
 
+def test_without_an_smtc_yield_only_the_audibility_check_pauses(tmp_path):
+    # #361: on an account of its own the replay runs beside the listener.
+    path = tmp_path / "guards.jsonl"
+    guards = ReplayGuards(_Scripted([True, False]), None, journal_path=path)
+
+    assert [guards(), guards()] == ["continue", "pause"]
+    assert [(e["guard"], e["passed"]) for e in _lines(path)] == [
+        ("audibility", True),
+        ("audibility", False),
+    ]
+
+
 def test_failed_audibility_wins_without_reading_smtc(tmp_path):
     smtc = _Scripted([])  # would raise IndexError if read
     guards, _ = _guards(tmp_path, _Scripted([False]), smtc=smtc)

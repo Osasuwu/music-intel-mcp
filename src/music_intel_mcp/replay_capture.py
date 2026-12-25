@@ -37,9 +37,9 @@ Record contract (#276, grill 2026-11-03):
   :class:`ReplayLedgerEntry` -- every outcome, ``play_failed`` and ``yielded``
   included -- and an empty ``account`` is refused before capture starts. The
   ledger audits the replay account's windows; it is not applied to a
-  participant's own history export. While replay runs on the owner's own
-  account (#325), that account's export holds replay plays too; dropping them
-  by the ledger is #329.
+  participant's own history export. Replay ran on the owner's own account from
+  #325 to #361, so that account's export holds replay plays; dropping them by
+  the ledger is #329.
 - **Capture route.** ``capture_route`` (:data:`CaptureRoute`) is required. It
   goes on the per-user analysis record (the root record) and on the ``ok``
   journal entry; a pool record gains no field (pool records stay
@@ -184,8 +184,9 @@ class ReplayLedgerEntry(BaseModel):
     was one per loop invocation under #167 AC1). It audits the replay
     account's windows; an entry without an account is refused. Not applied to
     participants' history exports any more (D3: with a dedicated account
-    every export row is organic listening). While replay runs on the owner's
-    own account (#325) that does not hold for his export; #329 tracks it."""
+    every export row is organic listening). Replay ran on the owner's own
+    account from #325 to #361, so that does not hold for his export; #329
+    tracks it."""
 
     model_config = ConfigDict(extra="forbid")
 
