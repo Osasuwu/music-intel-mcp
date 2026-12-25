@@ -989,3 +989,65 @@ def test_a_second_failed_playback_check_is_a_play_failure(tmp_path):
         ("ok", None),
     ]
     assert driver.pauses == 3
+
+
+# --- #359: a track that only ever yields is set aside --------------------- #
+
+
+def test_a_track_that_yields_five_times_in_a_row_is_set_aside_and_the_run_ends(tmp_path):
+    store = UserStore(root=tmp_path)
+    driver = _YieldingDriver(_Capture(), {"abc-0": ["account_busy"] * 5})
+    shown: list[str] = []
+
+    class _Notifier:
+        def notify(self, title: str, message: str) -> None:
+            shown.append(message)
+
+    results = _run(
+        store,
+        [_t("abc"), _t("def")],
+        capture=driver.capture,
+        driver=driver,
+        notifier=_Notifier(),
+    )
+
+    assert [(r.track_id, r.outcome) for r in results] == [
+        ("mbid:M-abc-0", "yielded"),
+        ("mbid:M-def-0", "ok"),
+    ] + [("mbid:M-abc-0", "yielded")] * 4
+    journal = _journal(store)
+    assert [e["outcome"] for e in journal].count("requeued") == 4
+    assert [(e["track_id"], e["reason"]) for e in journal if e["outcome"] == "set_aside"] == [
+        ("mbid:M-abc-0", "yielded 5 times in a row: account_busy")
+    ]
+    assert _stop_line(store)["reason"] == "queue_empty"
+    assert "1 track(s) set aside" in shown[0]
+    # Not settled: a resumed run plays it again.
+    resumed = _run(
+        store,
+        [_t("abc")],
+        capture=driver.capture,
+        driver=driver,
+        resume=True,
+    )
+    assert [r.outcome for r in resumed] == ["ok"]
+
+
+def test_an_attempt_that_does_not_yield_restarts_the_yield_count(tmp_path):
+    store = UserStore(root=tmp_path)
+    capture = _Capture()
+    # The fifth attempt plays but comes out silent; the track then yields four
+    # more times and still gets its last attempt.
+    script = ["account_busy"] * 4 + [None] + ["account_busy"] * 4
+
+    class _SilentOnFifth(_YieldingDriver):
+        def play(self, track: TrackRef) -> None:
+            super().play(track)
+            if len(self.played) == 5:
+                self.capture.mode = "quiet"
+
+    driver = _SilentOnFifth(capture, {"abc-0": script})
+
+    results = _run(store, [_t("abc")], capture=capture, driver=driver)
+
+    assert [r.outcome for r in results] == ["yielded"] * 4 + ["silent"] + ["yielded"] * 4 + ["ok"]

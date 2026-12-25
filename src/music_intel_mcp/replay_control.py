@@ -35,6 +35,10 @@ FAILURE_STREAK_LIMIT = 3
 ``play_failed``, ``sample_rate_mismatch``, ``error`` and ``short`` (Пётр,
 16.11: a short capture is not a silent failure)."""
 
+YIELD_STREAK_LIMIT = 5
+"""Consecutive ``yielded`` attempts of one track after which the run sets that
+track aside instead of requeuing it (#359). It never stops the run."""
+
 DEFAULT_PAUSE_POLL_S = 5.0
 
 ES_CONTINUOUS = 0x80000000
