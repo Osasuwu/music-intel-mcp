@@ -102,10 +102,10 @@ def test_a_track_paused_and_resumed_is_recorded_after_the_pause(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("missing", [None, 0.0], ids=["no samples", "zeros"])
-def test_a_window_never_spans_a_break_in_the_sound(tmp_path, missing):
+@pytest.mark.parametrize(("seconds", "missing"), [(0.5, None), (4, 0.0)], ids=["hole", "zeros"])
+def test_a_window_never_spans_a_break_in_the_sound(tmp_path, seconds, missing):
     # The level differs before and after, to show what the window took.
-    player = FakePlayer(("a", 100, A), ("a", 4, missing), ("a", 130, B))
+    player = FakePlayer(("a", 100, A), ("a", seconds, missing), ("a", 130, B))
 
     levels, journal = _collect(tmp_path, player)
 
