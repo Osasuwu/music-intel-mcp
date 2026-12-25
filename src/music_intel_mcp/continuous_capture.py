@@ -50,7 +50,7 @@ def run_continuous_capture(
     poll_interval_s: float = 5.0,
     stop_event: threading.Event | None = None,
     on_result: Callable[[NowPlayingInfo, LiveCaptureResult | None], None] | None = None,
-    on_error: Callable[[NowPlayingInfo, Exception], None] | None = None,
+    on_error: Callable[[NowPlayingInfo | None, Exception], None] | None = None,
     sleep: Callable[[float], None] = time.sleep,
     rss_ceiling_mb: float = PEAK_RSS_CEILING_MB,
     rss_reader: Callable[[], float] | None = None,
@@ -64,6 +64,9 @@ def run_continuous_capture(
 
     ``journal_path`` defaults to :func:`~music_intel_mcp.live_pipeline.live_capture_journal_path`
     for ``store`` — a silent/short organic capture (#179) is journaled there.
+
+    ``on_error`` gets ``None`` for the track when now-playing itself could not
+    be read.
     """
     stop_event = stop_event or threading.Event()
     last_key: tuple[str, str, str] | None = None
@@ -71,7 +74,15 @@ def run_continuous_capture(
         journal_path = live_capture_journal_path(store)
 
     while not stop_event.is_set():
-        now_playing = now_playing_source.current()
+        try:
+            now_playing = now_playing_source.current()
+        except OSError as exc:
+            # A media session that refuses a call for a while (#368) must not
+            # end the collector.
+            if on_error is not None:
+                on_error(None, exc)
+            sleep(poll_interval_s)
+            continue
         if now_playing is None:
             last_key = None
         else:
@@ -106,11 +117,12 @@ def run_continuous_capture(
                     if on_error is not None:
                         on_error(now_playing, exc)
                 else:
-                    if result is not None and result.outcome == "interrupted":
-                        # A pause shorter than a poll must not cost the rest of
-                        # the play (#368).
-                        last_key = None
                     if on_result is not None:
                         on_result(now_playing, result)
+                    if result is not None and result.outcome == "interrupted":
+                        # Look at once: the next track is already playing, or
+                        # this one still is and has only begun again (#368).
+                        last_key = None
+                        continue
 
         sleep(poll_interval_s)

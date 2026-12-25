@@ -9,9 +9,12 @@ import threading
 import numpy as np
 import pytest
 
+from music_intel_mcp import capture, cli, desktop_app, inference, nowplaying
 from music_intel_mcp.continuous_capture import run_continuous_capture
 from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier
 from music_intel_mcp.live_identity import LiveIdentityResolver
+from music_intel_mcp.live_pipeline import LiveCaptureResult
+from music_intel_mcp.nowplaying import NowPlayingInfo
 from music_intel_mcp.store import UserStore
 from tests._fake_player import FakePlayer
 
@@ -25,9 +28,12 @@ class _LevelsHeard:
         return np.array([pcm.min(), pcm.max()])
 
 
-def _collect(tmp_path, player: FakePlayer) -> tuple[dict[str, list[float]], list[dict]]:
+def _collect(
+    tmp_path, player: FakePlayer, errors: list | None = None
+) -> tuple[dict[str, list[float]], list[dict]]:
     """Run the collector until the player's timeline is over. Returns the
-    levels stored per title, and the journal."""
+    levels stored per title, and the journal. ``errors`` is given when some are
+    expected."""
     store = UserStore(root=tmp_path)
     stop = threading.Event()
 
@@ -36,7 +42,7 @@ def _collect(tmp_path, player: FakePlayer) -> tuple[dict[str, list[float]], list
         if player.over:
             stop.set()
 
-    errors: list[Exception] = []
+    seen_errors: list = [] if errors is None else errors
     run_continuous_capture(
         now_playing_source=player,
         live_identity_resolver=LiveIdentityResolver(),
@@ -47,9 +53,9 @@ def _collect(tmp_path, player: FakePlayer) -> tuple[dict[str, list[float]], list
         stop_event=stop,
         sleep=sleep,
         rss_reader=lambda: 0.0,
-        on_error=lambda _info, exc: errors.append(exc),
+        on_error=lambda info, exc: seen_errors.append((info, exc)),
     )
-    assert errors == []
+    assert errors is not None or seen_errors == []
     assert player.captures and all(c.stopped for c in player.captures)
     levels = {
         r.provenance["raw_title"]: [round(x, 3) for x in r.embedding]
@@ -90,7 +96,6 @@ def test_the_track_before_may_sound_for_12_s_under_the_new_title(tmp_path):
 
 
 def test_a_track_paused_and_resumed_is_recorded_after_the_pause(tmp_path):
-    # The pause is over before the collector's next poll, 5 s later.
     player = FakePlayer(("a", 60, A), (None, 3, 0), ("a", 200, A))
 
     levels, journal = _collect(tmp_path, player)
@@ -104,7 +109,8 @@ def test_a_track_paused_and_resumed_is_recorded_after_the_pause(tmp_path):
 
 @pytest.mark.parametrize(("seconds", "missing"), [(0.5, None), (4, 0.0)], ids=["hole", "zeros"])
 def test_a_window_never_spans_a_break_in_the_sound(tmp_path, seconds, missing):
-    # The level differs before and after, to show what the window took.
+    # The level differs before and after, to show what the window took. Unlike
+    # Windows, the fake returns short for a hole of any length.
     player = FakePlayer(("a", 100, A), ("a", seconds, missing), ("a", 130, B))
 
     levels, journal = _collect(tmp_path, player)
@@ -135,7 +141,7 @@ def test_another_app_taking_over_ends_the_capture(tmp_path, monkeypatch):
 
 
 def test_a_capture_is_dropped_when_the_title_cannot_be_read(tmp_path, monkeypatch):
-    player = FakePlayer(("a", 160, A))
+    player = FakePlayer(("a", 280, A))
     current = player.current
 
     def refuses_once_in_the_middle():
@@ -145,7 +151,69 @@ def test_a_capture_is_dropped_when_the_title_cannot_be_read(tmp_path, monkeypatc
 
     monkeypatch.setattr(player, "current", refuses_once_in_the_middle)
 
-    levels, journal = _collect(tmp_path, player)
+    levels, journal = _collect(tmp_path, player, errors=[])
 
-    assert levels == {}
-    assert journal[0]["reason"] == "now-playing unreadable: OSError, 99 s of sound"
+    assert _seen(journal) == [
+        ("a", "interrupted", "now-playing unreadable: OSError, 99 s of sound"),
+        ("a", "accepted", "analysed"),  # begun again, the track still plays
+    ]
+    assert levels == {"a": [A, A]}
+
+
+def test_the_collector_outlives_a_media_session_that_refuses_for_a_while(tmp_path, monkeypatch):
+    player = FakePlayer(("a", 200, A))
+    current = player.current
+    errors = []
+
+    def refuses_at_first():
+        if player.clock < 20:
+            raise OSError("the session is gone")
+        return current()
+
+    monkeypatch.setattr(player, "current", refuses_at_first)
+
+    levels, _ = _collect(tmp_path, player, errors)
+
+    assert levels == {"a": [A, A]}
+    assert [(info, str(exc)) for info, exc in errors] == [(None, "the session is gone")] * 4
+
+
+def test_scattered_silences_do_not_add_up_to_a_player_without_sound(tmp_path):
+    player = FakePlayer(*[("a", 5, A), ("a", 1, 0.0)] * 25, ("a", 140, A))
+
+    assert _collect(tmp_path, player)[0] == {"a": [A, A]}
+
+
+def test_one_capture_from_the_command_line_follows_its_track_too(tmp_path, monkeypatch, capsys):
+    player = FakePlayer(("a", 30, A), ("b", 200, B))
+    monkeypatch.setattr(nowplaying, "SmtcNowPlayingSource", lambda **_: player)
+    monkeypatch.setattr(
+        capture, "WasapiProcessLoopbackCapture", lambda target_pid: player.open_capture()
+    )
+    monkeypatch.setattr(inference, "DiscogsEffnetOnnxModel", _LevelsHeard)
+    monkeypatch.setattr(inference, "MtgJamendoClassifier", lambda: None)
+    monkeypatch.setattr(cli, "_build_live_resolver", lambda args: LiveIdentityResolver())
+
+    assert cli.main(["capture-spike", "--data-dir", str(tmp_path)]) == 1
+
+    assert "discarded capture (interrupted)" in capsys.readouterr().out
+
+
+def test_the_tray_does_not_say_captured_for_a_capture_that_stored_nothing(tmp_path, monkeypatch):
+    shown = []
+
+    def collector(on_result, **_):
+        track = NowPlayingInfo(title="a", artist="Artist", app_id="Spotify.exe")
+        for outcome in ("interrupted", "short", "silent", "ok"):
+            on_result(track, LiveCaptureResult(None, None, None, outcome=outcome))
+            shown.append(status.get())
+
+    monkeypatch.setattr(desktop_app, "run_continuous_capture", collector)
+    monkeypatch.setattr(desktop_app, "_build_live_resolver", lambda store: LiveIdentityResolver())
+    monkeypatch.setattr(inference, "DiscogsEffnetOnnxModel", lambda: None)
+    monkeypatch.setattr(inference, "MtgJamendoClassifier", lambda: None)
+    status = desktop_app._Status()
+
+    desktop_app._run_loop(threading.Event(), status, UserStore(root=tmp_path))
+
+    assert shown == ["skipped: Artist - a"] * 3 + ["captured: Artist - a"]

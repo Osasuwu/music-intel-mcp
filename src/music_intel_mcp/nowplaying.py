@@ -111,6 +111,7 @@ class SmtcNowPlayingSource:
         self._identity_resolver = identity_resolver
         self._replay_browser = replay_browser
         self._admission_memo: dict[tuple[str, str, str], bool | float] = {}
+        self._dropped: set[tuple[str, str, str]] = set()
         self._last: NowPlayingInfo | None = None
         self._drop_log_path = (
             Path(drop_log_path)
@@ -119,6 +120,9 @@ class SmtcNowPlayingSource:
         )
 
     def _log_drop(self, info: NowPlayingInfo) -> None:
+        if track_key(info) in self._dropped:
+            return
+        self._dropped.add(track_key(info))
         self._drop_log_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {"title": info.title, "artist": info.artist, "app_id": info.app_id}
         with self._drop_log_path.open("a", encoding="utf-8") as fh:
@@ -231,7 +235,7 @@ def _classify_app(
 
 RUNG_ERROR_RETRY_S = 300.0
 """Cooldown before a browser tab rejected by a rung error is re-resolved
-(#326 round 2): retrying on every 5 s poll would re-run Spotify's backoff
+(#326 round 2): retrying on every read would re-run Spotify's backoff
 each time against a throttled or failing API."""
 
 
@@ -254,8 +258,8 @@ def _is_resolvable(
     this.
 
     ``admission_memo`` caches the verdict per ``(title, artist, app_id)`` for
-    the session's lifetime (#145 AC2) — this gate runs on every 5s poll, not
-    once per track, so without memoization the same browser track would walk
+    the session's lifetime (#145 AC2) — this gate runs on every read (a 5 s
+    poll, or once a second during a capture), not once per track, so without memoization the same browser track would walk
     the waterfall repeatedly.
 
     A rejection caused by a rung error (#326: the waterfall falls through to
@@ -319,14 +323,15 @@ def _select_now_playing(
 
     An app with two sessions playing at once (a browser tab and an installed
     web app) is left out too: capture is per process tree, so it would record
-    both under one name (#368).
+    both under one name (#368). Each of them is a drop at every call; the
+    caller's sink keeps one line per track.
     """
     if admission_memo is None:
         admission_memo = {}
     playing_per_app = Counter(_app_stem(c.info.app_id) for c in candidates if c.is_playing)
     allowlisted = []
     for candidate in candidates:
-        if not candidate.is_playing or playing_per_app[_app_stem(candidate.info.app_id)] > 1:
+        if not candidate.is_playing:
             continue
         if _app_stem(candidate.info.app_id) == replay_browser:
             continue
@@ -334,6 +339,10 @@ def _select_now_playing(
             candidate.info.app_id, spotify_stem=spotify_stem, browser_stems=browser_stems
         )
         if app_class == "other":
+            continue
+        if playing_per_app[_app_stem(candidate.info.app_id)] > 1:
+            if on_drop is not None:
+                on_drop(candidate.info)
             continue
         if app_class == "browser":
             was_cached = track_key(candidate.info) in admission_memo

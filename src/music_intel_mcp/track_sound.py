@@ -22,9 +22,9 @@ from .capture import AudioFrame, LoopbackSource
 
 READ_S = 1.0
 TAIL_S = 3.0
-MAX_SOUNDLESS_READS = 10
-"""With no sound the backend waits up to 2 s per read, so this is 10 to 20 s.
-A start of 11 s was observed live (#275)."""
+MAX_SOUNDLESS_READS = 20
+"""20 s of zeros, or up to 40 s when the backend waits for samples that do not
+come. A start of 11 s was observed live (#275)."""
 
 
 class TrackLost(Exception):
@@ -62,8 +62,9 @@ def track_sound(
             reason = lost()
             if reason is not None:
                 raise TrackLost(f"{reason}, {heard_s:.0f} s of sound")
-            # Windows hands out zeros for an app that renders nothing, and
-            # fewer samples than asked for when the stream has a hole.
+            # Windows hands out zeros for an app that renders nothing. The
+            # backend returns short when more than a second is missing; a
+            # smaller hole goes unseen (#344).
             if len(frame.samples) < int(read_s * frame.sample_rate) or not frame.samples.any():
                 soundless += 1
                 if soundless == MAX_SOUNDLESS_READS:

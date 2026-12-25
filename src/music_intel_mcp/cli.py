@@ -891,7 +891,8 @@ def _cmd_capture_loop(args: argparse.Namespace) -> int:
         )
 
     def on_error(now_playing, exc: Exception) -> None:
-        print(f"error on '{now_playing.artist} - {now_playing.title}': {exc}")
+        track = f"{now_playing.artist} - {now_playing.title}" if now_playing else "now playing"
+        print(f"error on '{track}': {exc}")
 
     print(f"capture-loop running (poll every {args.poll_interval}s, Ctrl+C to stop)...")
     try:

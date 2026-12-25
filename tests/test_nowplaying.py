@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -549,6 +550,16 @@ def test_a_media_session_that_refuses_a_call_is_asked_three_times(
             source.current()
 
 
+def test_a_dropped_track_is_written_down_once(monkeypatch, tmp_path):
+    sessions = [FakeSession("MSEdge", "Song", "Artist"), FakeSession("MSEdge.App", "Talk", "Host")]
+    source, _ = _smtc(monkeypatch, tmp_path, *sessions)
+
+    assert [source.current() for _ in range(3)] == [None] * 3
+
+    lines = (tmp_path / "drops.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["title"] for line in lines] == ["Song", "Talk"]
+
+
 def test_one_app_playing_two_things_at_once_is_not_recorded():
     """#368: a browser tab and an installed web app share a process tree, so a
     capture would hold both sounds under one name."""
@@ -571,4 +582,7 @@ def test_one_app_playing_two_things_at_once_is_not_recorded():
     )
 
     assert _select_now_playing([web_app], resolver=everything) is web_app.info
-    assert _select_now_playing([web_app, tab, other], resolver=everything) is other.info
+    drops = []
+    both = [web_app, tab, other]
+    assert _select_now_playing(both, resolver=everything, on_drop=drops.append) is other.info
+    assert drops == [web_app.info, tab.info]
