@@ -21,25 +21,38 @@ _VERSION_WORDS = {
     "cover": "cover",
     "covers": "cover",
     "covered": "cover",
+    "tribute": "cover",
     "кавер": "cover",
     "karaoke": "karaoke",
     "караоке": "karaoke",
+    "минусовка": "karaoke",
     "instrumental": "instrumental",
+    "piano": "instrumental",
     "acapella": "acapella",
+    "cappella": "acapella",
     "live": "live",
+    "vivo": "live",
+    "concert": "live",
+    "концерт": "live",
     "unplugged": "live",
     "remix": "remix",
+    "remixed": "remix",
+    "remixes": "remix",
     "rmx": "remix",
     "ремикс": "remix",
     "mashup": "remix",
     "bootleg": "remix",
+    "speed": "changed speed",
+    "slow": "changed speed",
     "sped": "changed speed",
     "spedup": "changed speed",
     "slowed": "changed speed",
     "nightcore": "changed speed",
     "reverb": "changed speed",
+    "reverbed": "changed speed",
     "8d": "8d",
     "acoustic": "acoustic",
+    "акустика": "acoustic",
     "demo": "demo",
 }
 # The same for scripts written without spaces, found anywhere in the text.
@@ -50,12 +63,31 @@ _UNSPACED_VERSION_WORDS = {
     "ライブ": "live",
 }
 
+# On a channel's name only these say what its videos are: live and acoustic
+# are also in the names of labels.
+_CHANNEL_VERSIONS = {"cover", "karaoke"}
+# Words that may stand beside a name without making it another song's name.
+# fmt: off
+_NEUTRAL_WORDS = {
+    "a", "an", "and", "at", "by", "from", "in", "of", "on", "the", "with", "official",
+    "video", "audio", "music", "lyric", "lyrics", "clip", "mv", "pv", "hd", "hq", "4k",
+    "uhd", "visualizer", "visualiser", "remaster", "remastered", "original", "version",
+    "edit", "mix", "radio", "single", "album", "extended", "full", "explicit", "clean",
+    "mono", "stereo", "soundtrack", "ost", "theme", "bonus", "track", "song", "new",
+    "years", "year", "anniversary", "deluxe", "edition", "feat", "ft", "featuring", "prod",
+    "game", "ver",
+}
+# fmt: on
+
 # "&" is "and"; the letters have no accent for NFKD to take off.
 _LETTERS = str.maketrans({"&": " and ", "ł": "l", "ø": "o", "đ": "d", "æ": "ae", "œ": "oe"})
 _BRACKETED = re.compile(r"[(\[（【][^)\]）】]*[)\]）】]")
 _SUFFIX = re.compile(r"\s[-–—]\s")
 _FEATURED = re.compile(r"\s(?:feat|ft|featuring)\b\.?\s", re.IGNORECASE)
-_SEGMENTS = re.compile(r"\s[-–—|]\s|\s?[:：]\s")
+_SOURCE_OR_GUEST = re.compile(r"\s(?:feat|ft|featuring|from)\s")
+# Where one part of a title ends: a spaced or long dash, or any symbol that is
+# not used inside names.
+_PARTS = re.compile(r"\s[-‐–]\s|[^\w\s'’.,&!?*+‐–-]|''")
 _UNSPACED_SCRIPT = re.compile(r"[\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff]")
 
 
@@ -64,15 +96,21 @@ def mismatch(track: TrackRef, title: str | None, channel: str | None) -> str | N
     if not title:
         return "no title"
     name = _core_name(track.name)
-    segments = _without_artist_segment(title, track.artist)
-    if not _contains(segments, name):
+    if not _contains(title, name):
         return "other title"
     wanted = _versions(_remove(track.name, name))
-    found = _versions(_remove(_remove(segments, name), track.artist))
+    found = _versions(_remove(_remove(title, name), track.artist))
+    found |= _versions(_remove(channel or "", track.artist)) & _CHANNEL_VERSIONS
     if wanted != found:
         extra = sorted(wanted ^ found)
         return f"other version ({', '.join(extra)})"
-    if channel != PLACEHOLDER_CHANNEL and not _names_artist(track.artist, title, channel or ""):
+    if _continues(title, name, track.artist):
+        return "other title"
+    if not _names_part(track.name, name, title):
+        return "other part or version"
+    # a name that holds the artist's own does not name the artist
+    rest = _remove(title, name) if _contains(name, _bare(track.artist)) else title
+    if channel != PLACEHOLDER_CHANNEL and not _names_artist(track.artist, rest, channel or ""):
         return "artist not named"
     return None
 
@@ -129,20 +167,53 @@ def _versions(text: str) -> set[str]:
     return found | {v for k, v in _UNSPACED_VERSION_WORDS.items() if "".join(_words(k)) in joined}
 
 
-def _without_artist_segment(title: str, artist: str) -> str:
-    """The title without its "Artist - " part, so that a song named after its
-    artist is not found in the artist's own name."""
-    segments = _SEGMENTS.split(title)
-    for i, segment in enumerate(segments):
-        if len(segments) > 1 and _words(segment) == _words(artist):
-            return " - ".join(segments[:i] + segments[i + 1 :])
-    return title
+def _continues(title: str, name: str, artist: str) -> bool:
+    """Whether the name is only the start or the middle of a longer one ("Stay"
+    in "Stay With Me"): every part of the title that has it has other words
+    too. For a song named after its artist, any other words in the title count:
+    the name may be there as the artist's. Scripts without spaces are not
+    checked."""
+    if _UNSPACED_SCRIPT.search(name) or not _words(name):
+        return False
+    parts = _PARTS.split(_FEATURED.sub(" | ", f"{title} "))
+    beside = [
+        [
+            w
+            for w in _other_words(_remove(_remove(p, name), artist))
+            if not _UNSPACED_SCRIPT.search(w)
+        ]
+        for p in parts
+        if _contains(p, name)
+    ]
+    if _words(_bare(name)) == _words(_bare(artist)):
+        return bool(_other_words(_remove(_remove(title, name), artist)))
+    return bool(beside) and all(beside)
+
+
+def _names_part(full_name: str, name: str, title: str) -> bool:
+    """Whether the title has a word of what the core name left out, such as
+    the movement or the remixer, when that says anything."""
+    left_out = _SOURCE_OR_GUEST.split(f" {_remove(full_name, name)} ")[0]
+    words = _other_words(left_out)
+    return not words or any(_contains(title, w) for w in words)
+
+
+def _other_words(text: str) -> list[str]:
+    """The words that are neither neutral, a version nor a number."""
+    return [
+        w
+        for w in _words(text)
+        if w not in _NEUTRAL_WORDS and w not in _VERSION_WORDS and not w.isdigit()
+    ]
+
+
+def _bare(artist: str) -> str:
+    return re.sub(r"(?i)^the\s+", "", artist.strip())
 
 
 def _names_artist(artist: str, title: str, channel: str) -> bool:
     handle = re.sub(r"(?i)(vevo|official|music)$", "", channel.strip())
-    for name in (artist, re.split(r"[,;&]", artist)[0]):
-        name = re.sub(r"(?i)^the\s+", "", name.strip())
+    for name in (artist, _bare(artist), _bare(re.split(r"[,;]", artist)[0])):
         if name and any(_contains(text, name) for text in (title, channel, handle)):
             return True
     return False

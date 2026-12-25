@@ -201,8 +201,7 @@ class SearchFailedError(RuntimeError):
 
 class YtDlpYouTubeSearch:
     """``ytsearch5`` through yt-dlp, flat (metadata only, nothing fetched but
-    the result list). Not unit-tested: exercised only on the operator's run,
-    like ``YtDlpStreamDecodeSource``."""
+    the result list)."""
 
     def search(self, query: str) -> list[SearchCandidate]:
         import yt_dlp

@@ -22,6 +22,7 @@ from music_intel_mcp.section_probe_offline import (
     LUFS_TARGET,
     SearchCandidate,
     SearchFailedError,
+    YtDlpYouTubeSearch,
     embed_probe_track,
     format_offline_report,
     integrated_loudness,
@@ -162,6 +163,46 @@ def test_match_rejects_results_outside_two_seconds_or_without_duration():
         SearchCandidate("unknown", None, "Song A", "Band A"),
     ]
     assert match_candidate(candidates, SONG_A, 200.0) == (None, [])
+
+
+def test_search_reads_each_result_and_reports_a_failed_one(monkeypatch):
+    entries = [
+        {"id": "a", "duration": 200, "title": "Old Harbour", "channel": "Bandits"},
+        {"id": "b", "duration": None, "title": "New Bridge", "uploader": "Someone"},
+        {"id": None},
+        None,
+    ]
+
+    class DownloadError(Exception):
+        pass
+
+    class YoutubeDL:
+        def __init__(self, opts):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def extract_info(self, query, download):
+            assert not download
+            if query == "ytsearch5:broken":
+                raise DownloadError("HTTP 429")
+            return {"entries": entries}
+
+    fake = types.SimpleNamespace(
+        YoutubeDL=YoutubeDL, utils=types.SimpleNamespace(DownloadError=DownloadError)
+    )
+    monkeypatch.setitem(sys.modules, "yt_dlp", fake)
+
+    assert YtDlpYouTubeSearch().search("bandits old harbour") == [
+        SearchCandidate("a", 200.0, "Old Harbour", "Bandits"),
+        SearchCandidate("b", None, "New Bridge", "Someone"),
+    ]
+    with pytest.raises(SearchFailedError, match="429"):
+        YtDlpYouTubeSearch().search("broken")
 
 
 def test_match_passes_over_another_song_of_the_same_length_for_a_later_result():
