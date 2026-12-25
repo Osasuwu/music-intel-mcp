@@ -16,6 +16,8 @@ gets its own `docs/domain/` file and a line here; new terms go straight into the
 
 - [Product framing](docs/domain/product-framing.md) — read when deciding what the product is for, or how Understand / Discover / Act relate.
 - [Shared-store schema (V0)](docs/domain/shared-store-schema.md) — read when touching the Supabase shared metadata store, its migrations, or `shared_store.py`.
+- [Shared embedding base](docs/domain/shared-embedding-base.md) — read when touching the base friends' collectors send to: `supabase/shared_base/`, `shared_base.py`, `shared_base_owner.py`, the `shared-*` commands (#265).
+- [Friends' collector](docs/domain/friends-collector.md) — read when touching the app friends install: `track_capture.py`, `friend_app.py`, `friend_window.py`, `packaging/` (#367).
 - [Identity resolution (V0)](docs/domain/identity-resolution.md) — read when touching the batch/history track identity waterfall (`identity.py`, the ISRC → MBID index).
 - [Live-capture identity & session selection (#139)](docs/domain/live-capture-identity.md) — read when touching live-capture track identity (`live_identity.py`), now-playing session selection, track-name normalization, or how collector records join history (own-history rung, capture aliases, the analyze-time collector link, #326).
 - [Artist identity resolution (#102)](docs/domain/artist-identity-resolution.md) — read when touching artist MBID resolution (`artist_identity.py`).

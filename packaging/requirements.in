@@ -1,0 +1,2 @@
+# Build tool of packaging/build.ps1, on top of the live-capture and desktop extras.
+pyinstaller>=6.10
