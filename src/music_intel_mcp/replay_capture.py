@@ -30,7 +30,8 @@ Record contract (#276, grill 2026-11-03):
   :class:`~music_intel_mcp.replay_control.RunControl`, polled before every
   capture read) ends the attempt ``yielded`` and discards its buffer.
   ``process_replay_queue`` puts a yielded track at the back of the queue
-  without spending its requeue. (#276 shipped this as a ``should_yield``
+  without spending its requeue, until the track has yielded
+  ``YIELD_STREAK_LIMIT`` times in a row (#359). (#276 shipped this as a ``should_yield``
   callable; #279 folded it into run control -- one control path.)
 - **Ledger.** With ``ledger_path`` set, every play attempt appends one
   :class:`ReplayLedgerEntry` -- every outcome, ``play_failed`` and ``yielded``
@@ -91,6 +92,7 @@ from .replay_control import (
     DEFAULT_PAUSE_POLL_S,
     FAILURE_STREAK_LIMIT,
     SILENT_STREAK_LIMIT,
+    YIELD_STREAK_LIMIT,
     ControlSignal,
     KeepAwake,
     Notifier,
@@ -241,8 +243,8 @@ RESUME_SKIP_ATTEMPTS = 2  # silent/short attempts after which a track is given u
 def journal_handled_track_ids(path: Path) -> set[str]:
     """Track ids a resumed run must not play again (#277): any with an ``ok``
     entry, and any with ``RESUME_SKIP_ATTEMPTS`` ``silent``/``short`` entries
-    (the first attempt plus its one requeue). ``requeued``, ``yielded`` and
-    ``play_failed`` entries do not count. A missing journal handles nothing."""
+    (the first attempt plus its one requeue). ``requeued``, ``yielded``,
+    ``set_aside`` and ``play_failed`` entries do not count. A missing journal handles nothing."""
     if not path.exists():
         return set()
     done: set[str] = set()
@@ -689,6 +691,13 @@ def process_replay_queue(
     track goes to the back of the queue and journals ``requeued`` (reason
     ``yielded``) without spending its requeue (#276); a ``stopped`` one is not requeued.
 
+    A track that yields :data:`YIELD_STREAK_LIMIT` times in a row, whatever the
+    reasons, is set aside (#359): it is not requeued, the journal gets one
+    ``set_aside`` line with the last reason, and the run goes on. Without this a
+    track that always yields kept the run from ever ending. Any other outcome of
+    the track restarts its count. The journal does not settle such a track, so
+    ``resume=True`` plays it again.
+
     Same-account replay (#325): ``pause_reason`` names why run control is
     paused (the account is busy or unreadable) for its notice and journal;
     ``confirm_playback`` (passed through ``run_kwargs`` to
@@ -742,21 +751,26 @@ def process_replay_queue(
         queue[:] = [t for t in queue if canonical_track_id(t) not in handled]
     requeue_counts: dict[str, int] = {}
     taken_over: set[str] = set()  # tracks whose last attempt was a takeover
+    yield_counts: dict[str, int] = {}  # each track's yields in a row
+    set_aside = 0
     silent_streak = 0
     failure_streak = 0
     stop_reason: RunStopReason = "queue_empty"
 
-    def _requeued(track: TrackRef, track_id: str, reason: str) -> None:
-        queue.append(track)
+    def _note(track_id: str, outcome: str, reason: str) -> None:
         ts = now()
         _journal(
             journal_path,
             track_id=track_id,
-            outcome="requeued",
+            outcome=outcome,
             started_at=ts,
             ended_at=ts,
             reason=reason,
         )
+
+    def _requeued(track: TrackRef, track_id: str, reason: str) -> None:
+        queue.append(track)
+        _note(track_id, "requeued", reason)
 
     try:
         while queue:
@@ -807,6 +821,20 @@ def process_replay_queue(
                 failure_streak += 1
 
             if outcome.outcome == "yielded":
+                yields = yield_counts.get(outcome.track_id, 0) + 1
+                yield_counts[outcome.track_id] = yields
+            else:
+                yields = 0
+                yield_counts.pop(outcome.track_id, None)
+
+            if yields >= YIELD_STREAK_LIMIT:
+                set_aside += 1
+                _note(
+                    outcome.track_id,
+                    "set_aside",
+                    f"yielded {yields} times in a row: {outcome.reason}",
+                )
+            elif outcome.outcome == "yielded":
                 _requeued(track, outcome.track_id, "yielded")
             elif outcome.outcome in _REQUEUED_OUTCOMES or (
                 outcome.outcome == "play_failed"
@@ -836,7 +864,8 @@ def process_replay_queue(
         notify_safely(
             notifier,
             "Replay run ended",
-            f"reason: {stop_reason}; {len(results)} attempt(s)",
+            f"reason: {stop_reason}; {len(results)} attempt(s)"
+            + (f"; {set_aside} track(s) set aside, --resume plays them again" if set_aside else ""),
         )
     finally:
         _release_keep_awake(keep_awake)

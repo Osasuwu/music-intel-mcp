@@ -30,7 +30,8 @@ holds and ``continue`` otherwise; it never answers ``stop``.
   (:class:`ReplayOwnTracks`) is the replay's own mirror and never yields,
   whatever its audio sessions show (#310: with no ``Spotify.exe`` audio
   session the phantom fell under the locked rule and the run yielded to
-  itself every cycle). A session showing any other track still yields.
+  itself every cycle). Titles are compared without regard to brackets and
+  dashes (#359). A session showing any other track still yields.
   Owner's answers
   on #280 (2026-12-04): pycaw/comtypes for Core Audio; yield on ``PLAYING`` and
   rendering. The quiet window restarts at each rendering poll, which absorbs a
@@ -64,6 +65,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import re
 import threading
 import time
 from collections import deque
@@ -274,6 +276,16 @@ def _norm(text: str) -> str:
     return " ".join(text.casefold().split())
 
 
+_TITLE_PUNCTUATION = re.compile(r"[()\[\]{}\-\u2010\u2011\u2012\u2013\u2014\u2015\u2212]")
+"""Brackets, the hyphen-minus, the Unicode hyphens and dashes, the minus sign."""
+
+
+def _norm_title(title: str) -> str:
+    """:func:`_norm` with brackets and dashes read as spaces (#359). A title
+    made of nothing else keeps them, so it is not taken for an empty one."""
+    return _norm(_TITLE_PUNCTUATION.sub(" ", title)) or _norm(title)
+
+
 class ReplayOwnTracks:
     """The tracks the replay itself started, the latest
     :data:`OWN_TRACKS_REMEMBERED` of them (#310).
@@ -283,17 +295,20 @@ class ReplayOwnTracks:
     replay account), not the participant listening. A session matches when its
     title equals the track's name and one artist string contains the other
     (SMTC may list every artist where the queue has the first, or the other way
-    round), both compared case- and whitespace-insensitively. An empty title or
-    artist never matches."""
+    round), both compared case- and whitespace-insensitively. Brackets and
+    dashes in a title do not count (#359): Spotify's API writes a version
+    suffix in brackets, ``Song (Live at Home)``, where the desktop app's
+    session has ``Song - Live at Home``. The words still do, so another version
+    of the song is another track. An empty title or artist never matches."""
 
     def __init__(self, remember: int = OWN_TRACKS_REMEMBERED) -> None:
         self._tracks: deque[tuple[str, str]] = deque(maxlen=remember)
 
     def note(self, track: TrackRef) -> None:
-        self._tracks.append((_norm(track.name), _norm(track.artist)))
+        self._tracks.append((_norm_title(track.name), _norm(track.artist)))
 
     def matches(self, title: str, artist: str) -> bool:
-        title, artist = _norm(title), _norm(artist)
+        title, artist = _norm_title(title), _norm(artist)
         if not title or not artist:
             return False
         return any(

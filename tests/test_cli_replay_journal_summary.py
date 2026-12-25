@@ -70,10 +70,11 @@ def test_replay_journal_summary_excludes_requeue_bookkeeping_from_attempt_count(
 def test_replay_journal_summary_does_not_count_yielded_as_an_attempt(tmp_path, capsys):
     """#269 L7: a yielded attempt is discarded and replayed later, so the track
     gets a second attempt on the same queue entry; counting ``yielded`` too
-    inflates the weekly denominator by one per yield."""
+    inflates the weekly denominator by one per yield. The ``set_aside`` line
+    (#359) only says such a track is not replayed again in this run."""
     store = UserStore(root=tmp_path)
     path = replay_journal_path(store)
-    for outcome in ("silent", "yielded", "requeued", "ok"):
+    for outcome in ("silent", "yielded", "requeued", "set_aside", "ok"):
         append_replay_journal_entry(
             path,
             ReplayJournalEntry(
@@ -90,6 +91,7 @@ def test_replay_journal_summary_does_not_count_yielded_as_an_attempt(tmp_path, c
     out = capsys.readouterr().out
     assert "2 attempts" in out
     assert "yielded: 1" in out
+    assert "set_aside: 1" in out
 
 
 def test_replay_journal_summary_excludes_run_stop_line_from_attempt_count(tmp_path, capsys):

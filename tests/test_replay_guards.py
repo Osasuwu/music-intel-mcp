@@ -268,6 +268,26 @@ def test_a_session_is_the_replays_own_when_title_and_artist_match(title, artist,
     assert _own(("Song", "Artist")).matches(title, artist) is own
 
 
+@pytest.mark.parametrize(
+    ("name", "title", "own"),
+    [
+        # #359: the API brackets a version suffix, desktop Spotify's SMTC
+        # session writes it after a dash.
+        ("Song (Live at Home)", "Song - Live at Home", True),
+        ("Song - Live at Home", "Song (Live at Home)", True),
+        ("Song [Live at Home]", "Song \u2013 Live at Home", True),
+        ("Song (Live at Home)", "Song", False),
+        ("Song (Live at Home)", "Song - Live at Work", False),
+        # Nothing but punctuation is still a title, not an empty one.
+        ("( )", "( )", True),
+        ("( )", "-", False),
+        ("( )", "", False),
+    ],
+)
+def test_brackets_and_dashes_in_a_title_do_not_hide_the_replays_own_track(name, title, own):
+    assert _own((name, "Artist")).matches(title, "Artist") is own
+
+
 def test_the_artist_match_holds_the_other_way_round_too():
     # The queue may carry every artist where SMTC shows the first.
     assert _own(("Song", "Artist, Guest")).matches("Song", "Artist")

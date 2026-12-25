@@ -1212,8 +1212,9 @@ def _cmd_replay_queue(args: argparse.Namespace) -> int:
 # repeats an attempt already counted, and the per-run `__run__` line (#279)
 # records why a run ended. A `yielded` attempt (#269 L7) gave way to organic
 # listening and is replayed from the back of the queue, so the replay is the
-# attempt; counting the yield too would inflate the weekly denominator.
-_NOT_ATTEMPTS = ("requeued", "run_stopped", "yielded")
+# attempt; counting the yield too would inflate the weekly denominator. A
+# `set_aside` line (#359) closes a track's row of yields and is no attempt either.
+_NOT_ATTEMPTS = ("requeued", "run_stopped", "yielded", "set_aside")
 
 
 def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
