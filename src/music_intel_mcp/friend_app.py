@@ -46,6 +46,7 @@ from .track_capture import POLL_S, Embed, Playback, TrackCollector
 log = logging.getLogger(__name__)
 
 _HOUR = 3600.0
+_AFTER_ERROR_S = 10.0  # a fault that stays must not fill the log
 
 
 class FriendState:
@@ -215,6 +216,7 @@ class FriendCollector:
                 # One track, or one refused call of Windows, must not end it.
                 log.exception("a track was lost")
                 self._set_trouble("не получается записать звук, пробую дальше")
+                self._stop.wait(_AFTER_ERROR_S)
                 continue
             if outcome is not None:
                 log.info("track: %s", outcome)

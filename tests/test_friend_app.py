@@ -230,6 +230,7 @@ def test_the_uninstaller_learns_that_the_base_did_not_answer(installed):
 
 def test_the_model_is_waited_for_and_a_lost_track_does_not_end_the_loop(state, monkeypatch):
     monkeypatch.setattr(friend_app, "POLL_S", 0.001)
+    monkeypatch.setattr(friend_app, "_AFTER_ERROR_S", 0.001)
     state.agree(CODE)
     attempts = []
 
