@@ -809,12 +809,15 @@ def _cmd_capture_spike(args: argparse.Namespace) -> int:
         InMemoryNowPlayingSource,
         SmtcNowPlayingSource,
     )
+    from .replay_presence import running_replay_browser
     from .store import resolve_data_root
 
     live_resolver = _build_live_resolver(args)
-    drop_log_path = resolve_data_root(args.data_dir) / DEFAULT_DROP_LOG_FILENAME
+    root = resolve_data_root(args.data_dir)
     now_playing = SmtcNowPlayingSource(
-        identity_resolver=live_resolver, drop_log_path=drop_log_path
+        identity_resolver=live_resolver,
+        replay_browser=lambda: running_replay_browser(root),
+        drop_log_path=root / DEFAULT_DROP_LOG_FILENAME,
     ).current()
     if now_playing is None:
         print("nothing is currently playing (SMTC reports no active session)")
@@ -865,6 +868,7 @@ def _cmd_capture_loop(args: argparse.Namespace) -> int:
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .nowplaying import DEFAULT_DROP_LOG_FILENAME, SmtcNowPlayingSource
+    from .replay_presence import running_replay_browser
 
     live_resolver = _build_live_resolver(args)
     store = _open_store(args)
@@ -897,6 +901,7 @@ def _cmd_capture_loop(args: argparse.Namespace) -> int:
         run_continuous_capture(
             now_playing_source=SmtcNowPlayingSource(
                 identity_resolver=live_resolver,
+                replay_browser=lambda: running_replay_browser(store.root),
                 drop_log_path=store.root / DEFAULT_DROP_LOG_FILENAME,
             ),
             live_identity_resolver=live_resolver,
@@ -1021,16 +1026,24 @@ def _cmd_spotify_login(args: argparse.Namespace) -> int:
     import secrets
     from urllib.parse import urlparse
 
+    import httpx
+
+    from .backfill_playlist import fetch_current_user_id
     from .spotify_user_auth import (
         PLAYBACK_SCOPES,
         PLAYLIST_SCOPES,
+        REPLAY_TOKEN_FILENAME,
+        USER_TOKEN_FILENAME,
         SpotifyUserAuth,
         build_authorize_url,
         generate_pkce_pair,
     )
 
     store = _open_store(args)
-    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    names = (USER_TOKEN_FILENAME, REPLAY_TOKEN_FILENAME)
+    own_name, other_name = reversed(names) if args.replay else names
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / f"{own_name}.new")
+    other = SpotifyUserAuth(client_id=app_id, token_path=store.root / other_name)
 
     verifier, challenge = generate_pkce_pair()
     state = secrets.token_urlsafe(16)
@@ -1043,7 +1056,10 @@ def _cmd_spotify_login(args: argparse.Namespace) -> int:
         code_challenge=challenge,
         state=state,
         scopes=PLAYLIST_SCOPES + PLAYBACK_SCOPES,
+        show_dialog=args.replay,
     )
+    if args.replay:
+        print("open it in the browser that is signed in to the replay account")
     print(f"open this URL to authorize: {authorize_url}")
 
     port = urlparse(redirect_uri).port or 8888
@@ -1054,7 +1070,38 @@ def _cmd_spotify_login(args: argparse.Namespace) -> int:
         return 2
 
     auth.exchange_code(code=code, redirect_uri=redirect_uri, code_verifier=verifier)
+    # Nothing replaces a saved login before its account is known (#361): a
+    # login made in the wrong browser would take the other account's place.
+    try:
+        account = fetch_current_user_id(access_token=auth.access_token)
+    except httpx.HTTPError as exc:
+        auth.token_path.unlink()
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 403:
+            print(
+                "error: Spotify refuses this app for the account (403) — nothing saved; add its "
+                "name and email in the Spotify developer dashboard, the app's User Management "
+                "tab, then run this again"
+            )
+        else:
+            print(f"error: account not read, nothing saved: {type(exc).__name__}: {exc}")
+        return 4
+    if other.is_authorized():
+        try:
+            same = fetch_current_user_id(access_token=other.access_token) == account
+        except httpx.HTTPError as exc:
+            same = False
+            print(f"note: account not compared with {other_name}: {type(exc).__name__}: {exc}")
+        if same:
+            auth.token_path.unlink()
+            print(
+                f"error: this is account '{account}', which {other_name} already holds — nothing "
+                "saved; sign in to the other account in that browser and run this again"
+            )
+            return 4
+    os.replace(auth.token_path, store.root / own_name)
     print("authorized — token saved")
+    if args.replay:
+        print(f"replay with: --dedicated-account --account {account}")
     return 0
 
 
@@ -1070,10 +1117,10 @@ def _cmd_backfill_playlist(args: argparse.Namespace) -> int:
         print(f"error: {_SPOTIFY_CLIENT_ID_ENV} not set")
         return 2
 
-    from .spotify_user_auth import SpotifyUserAuth
+    from .spotify_user_auth import USER_TOKEN_FILENAME, SpotifyUserAuth
 
     store = _open_store(args)
-    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / USER_TOKEN_FILENAME)
     if not auth.is_authorized():
         print("not authorized — run `music-intel spotify-login` first")
         return 2
@@ -1332,9 +1379,11 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
 
 
 def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
-    """#281: replay a ``replay-queue`` file on the replay account (for now the
-    owner's own, #325) in the replay browser's web-player tab, capturing each
-    track by per-process loopback on the per-app route (#275). Consent (scope
+    """#281: replay a ``replay-queue`` file on the replay account in the replay
+    browser's web-player tab, capturing each track by per-process loopback on
+    the per-app route (#275). With ``--dedicated-account`` (#361) that is an
+    account used for replay alone: it has its own login file, and other media
+    playing on the PC does not pause the replay. Consent (scope
     ``replay-capture``) and the account (``GET /me`` ``id`` against
     ``--account``) are checked before anything plays; consent, the #280
     guards and the account's own playback are polled throughout, and the
@@ -1373,11 +1422,13 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         return 2
 
     from .backfill_playlist import fetch_current_user_id
-    from .spotify_user_auth import SpotifyUserAuth
+    from .spotify_user_auth import REPLAY_TOKEN_FILENAME, USER_TOKEN_FILENAME, SpotifyUserAuth
 
-    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    token_name = REPLAY_TOKEN_FILENAME if args.dedicated_account else USER_TOKEN_FILENAME
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / token_name)
     if not auth.is_authorized():
-        print("not authorized — run `music-intel spotify-login` on the replay account first")
+        login = "spotify-login --replay" if args.dedicated_account else "spotify-login"
+        print(f"not authorized — run `music-intel {login}` on the replay account first")
         return 2
     get_token = lambda: auth.access_token()  # noqa: E731
 
@@ -1513,12 +1564,20 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
 
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
+    from .nowplaying import _app_stem
     from .replay_control import WindowsKeepAwake
     from .replay_guards import ReplayOwnTracks, WindowsToastNotifier, build_replay_guards
+    from .replay_presence import announce_replay, running_replay_browser
     from .replay_spotify import SpotifyReplayDriver, run_spotify_replay
 
+    # The exe and the AUMID reduce to the same app stem, so the exe serves.
+    browser_app_id = args.browser_app_id or args.browser_exe
     notifier = WindowsToastNotifier()
     own_tracks = ReplayOwnTracks()  # one log: the driver notes, the SMTC yield reads (#310)
+    if running_replay_browser(store.root) is not None:
+        print("replay-capture-spotify: another replay already runs over this data root")
+        return 3
+    announce_replay(store.root, browser_stem=_app_stem(browser_app_id))
     print(f"replay-capture-spotify: {len(queue)} tracks queued (browser pid {browser_pid})")
     results = run_spotify_replay(
         queue=queue,
@@ -1532,10 +1591,11 @@ def _cmd_replay_capture_spotify(args: argparse.Namespace) -> int:
         track_duration_s=lambda t: client.track_duration_s(f"spotify:{t.spotify_id}"),
         guards=build_replay_guards(
             store,
-            browser_app_id=args.browser_app_id,
+            browser_app_id=browser_app_id,
             notifier=notifier,
             own_tracks=own_tracks,
             quiet_resume_s=args.quiet_resume,
+            yield_to_listening=not args.dedicated_account,
         ),
         capture=WasapiProcessLoopbackCapture(target_pid=browser_pid),
         store=store,
@@ -1584,9 +1644,9 @@ def _cmd_section_probe_offline(args: argparse.Namespace) -> int:
         print(f"error: {_SPOTIFY_CLIENT_ID_ENV} not set")
         return 2
 
-    from .spotify_user_auth import SpotifyUserAuth
+    from .spotify_user_auth import USER_TOKEN_FILENAME, SpotifyUserAuth
 
-    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / USER_TOKEN_FILENAME)
     if not auth.is_authorized():
         print("not authorized -- run `music-intel spotify-login` first")
         return 2
@@ -1871,9 +1931,9 @@ def _cmd_automated_playback(args: argparse.Namespace) -> int:
         print(f"error: {_SPOTIFY_CLIENT_ID_ENV} not set")
         return 2
 
-    from .spotify_user_auth import SpotifyUserAuth
+    from .spotify_user_auth import USER_TOKEN_FILENAME, SpotifyUserAuth
 
-    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / "spotify_user_token.json")
+    auth = SpotifyUserAuth(client_id=app_id, token_path=store.root / USER_TOKEN_FILENAME)
     if not auth.is_authorized():
         print("not authorized — run `music-intel spotify-login` first")
         return 2
@@ -2504,9 +2564,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay_capture_spotify.add_argument(
         "--account",
         required=True,
-        help="Spotify user id of the replay account (for now the owner's own, #325); "
-        "compared with GET /me "
+        help="Spotify user id of the replay account; compared with GET /me "
         "before the first play, and a mismatch plays nothing",
+    )
+    p_replay_capture_spotify.add_argument(
+        "--dedicated-account",
+        dest="dedicated_account",
+        action="store_true",
+        help="#361: the account is used for replay alone (logged in with `spotify-login "
+        "--replay`), so other media playing on this PC does not pause the replay",
     )
     p_replay_capture_spotify.add_argument(
         "--device-name",
@@ -2568,8 +2634,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_replay_capture_spotify.add_argument(
         "--browser-app-id",
         dest="browser_app_id",
-        default="Chrome",
-        help="SMTC app id of the replay browser, for the #280 guards (default: Chrome)",
+        default=None,
+        help="SMTC app id of the replay browser, for the guards (#280) and the live "
+        "collector, which skips it (#361); default: --browser-exe",
     )
     p_replay_capture_spotify.add_argument(
         "--resume",
@@ -2595,6 +2662,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="data root to write the local token file into "
         "(default: $MUSIC_INTEL_DATA_DIR or ./data)",
+    )
+    p_login.add_argument(
+        "--replay",
+        action="store_true",
+        help="#361: log in to the account used for replay alone, saved apart from the "
+        "login that holds your library and playlists",
     )
     p_login.add_argument(
         "--redirect-uri",

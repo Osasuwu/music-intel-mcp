@@ -129,6 +129,7 @@ def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) ->
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .nowplaying import DEFAULT_DROP_LOG_FILENAME, SmtcNowPlayingSource
+    from .replay_presence import running_replay_browser
 
     def capture_factory(now_playing):
         return WasapiProcessLoopbackCapture(target_pid=now_playing.process_id)
@@ -155,6 +156,7 @@ def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) ->
         run_continuous_capture(
             now_playing_source=SmtcNowPlayingSource(
                 identity_resolver=live_resolver,
+                replay_browser=lambda: running_replay_browser(store.root),
                 drop_log_path=store.root / DEFAULT_DROP_LOG_FILENAME,
             ),
             live_identity_resolver=live_resolver,

@@ -87,15 +87,22 @@ class SmtcNowPlayingSource:
     invisible. Selection across the enumerated, allowlisted, Playing
     candidates is delegated to :func:`_select_now_playing`, which needs
     ``identity_resolver`` to gate ambiguous browser-AUMID candidates.
+
+    ``replay_browser`` answers, at every read, which browser a running Spotify
+    replay plays in (:func:`~music_intel_mcp.replay_presence.
+    running_replay_browser`): what plays there is the replay, not the
+    listener (#361).
     """
 
     def __init__(
         self,
         *,
         identity_resolver: LiveIdentityResolver,
+        replay_browser: Callable[[], str | None],
         drop_log_path: str | Path | None = None,
     ) -> None:
         self._identity_resolver = identity_resolver
+        self._replay_browser = replay_browser
         self._admission_memo: dict[tuple[str, str, str], bool | float] = {}
         self._drop_log_path = (
             Path(drop_log_path)
@@ -140,6 +147,7 @@ class SmtcNowPlayingSource:
             resolver=self._identity_resolver,
             admission_memo=self._admission_memo,
             on_drop=self._log_drop,
+            replay_browser=self._replay_browser(),
         )
 
 
@@ -261,6 +269,7 @@ def _select_now_playing(
     admission_memo: dict[tuple[str, str, str], bool | float] | None = None,
     on_drop: Callable[[NowPlayingInfo], None] | None = None,
     clock: Callable[[], float] = time.monotonic,
+    replay_browser: str | None = None,
     spotify_stem: str = DEFAULT_SPOTIFY_APP_STEM,
     browser_stems: frozenset[str] = DEFAULT_BROWSER_APP_STEMS,
 ) -> NowPlayingInfo | None:
@@ -283,12 +292,17 @@ def _select_now_playing(
     I/O. Never called for the memo's cached rejections (only the resolver
     call site knows it's a fresh verdict) — see
     :class:`SmtcNowPlayingSource` for the JSONL sink.
+
+    ``replay_browser`` is the app stem of the browser a replay plays in
+    (#361). Its sessions are left out before the gate, with no drop recorded.
     """
     if admission_memo is None:
         admission_memo = {}
     allowlisted = []
     for candidate in candidates:
         if not candidate.is_playing:
+            continue
+        if _app_stem(candidate.info.app_id) == replay_browser:
             continue
         app_class = _classify_app(
             candidate.info.app_id, spotify_stem=spotify_stem, browser_stems=browser_stems
