@@ -131,7 +131,7 @@ def test_a_track_is_recorded_from_its_start_and_only_it(listen):
 
 
 def test_a_skipped_track_leaves_nothing_and_the_next_one_is_itself(listen):
-    """The owner's loop stores the blend of both under the first name."""
+    """#368."""
     player = Player(BEFORE, (track("skipped"), 60, 0.9), (track("Song"), 200, 0.2))
     store, outcomes = listen(player)
 
@@ -162,6 +162,7 @@ def test_the_short_silence_between_tracks_is_not_a_pause(listen):
     ("seconds", "level", "reason"),
     [
         (WINDOW_S + 2, 0.2, "too short"),  # whole, but its last seconds are not sure
+        (3, 0.2, "too short"),  # over before a second of it was sure
         (MAX_TRACK_S + 60, 0.2, "too long"),
         (200, 0.001, "too quiet"),
     ],

@@ -128,6 +128,7 @@ class _Status:
 def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) -> None:
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
+    from .live_pipeline import DISCARDED_OUTCOMES
     from .nowplaying import DEFAULT_DROP_LOG_FILENAME, SmtcNowPlayingSource
     from .replay_presence import running_replay_browser
 
@@ -135,13 +136,13 @@ def _run_loop(stop_event: threading.Event, status: _Status, store: UserStore) ->
         return WasapiProcessLoopbackCapture(target_pid=now_playing.process_id)
 
     def on_result(now_playing, result) -> None:
-        if result is None:
+        if result is None or result.outcome in DISCARDED_OUTCOMES:
             status.set(f"skipped: {now_playing.artist} - {now_playing.title}")
         else:
             status.set(f"captured: {now_playing.artist} - {now_playing.title}")
 
     def on_error(now_playing, exc: Exception) -> None:
-        status.set(f"error on '{now_playing.title}': {exc}")
+        status.set(f"error on '{now_playing.title if now_playing else 'now playing'}': {exc}")
 
     # Startup (resolver, model files) sits inside the guard too: a missing
     # model must reach the tray status, not kill this thread silently.

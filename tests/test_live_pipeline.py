@@ -40,30 +40,16 @@ from music_intel_mcp.nowplaying import InMemoryNowPlayingSource, NowPlayingInfo
 from music_intel_mcp.store import UserStore, load_aliases
 
 
-def _tone_frame(n: int, *, sample_rate: int = 16000, channels: int = 1, amplitude: float = 0.1):
-    t = np.arange(n) / sample_rate
-    tone = (amplitude * np.sin(2 * np.pi * 440.0 * t)).astype(np.float32)
-    samples = np.repeat(tone.reshape(-1, 1), channels, axis=1)
-    return AudioFrame(samples=samples, sample_rate=sample_rate)
+class _Tone(FakeLoopbackCapture):
+    """A tone of a chosen loudness."""
 
-
-class _ScriptedCapture:
-    """Returns a single fixed frame from ``read()`` regardless of the
-    requested duration — lets a test hand the organic path a silent or
-    short buffer directly, the same fake-sink idiom ``test_replay_capture.py``
-    uses for #166's gate."""
-
-    def __init__(self, frame: AudioFrame) -> None:
-        self._frame = frame
-
-    def start(self) -> None:
-        pass
+    def __init__(self, amplitude: float) -> None:
+        super().__init__(sample_rate=16000, channels=1)
+        self._gain = amplitude / 0.1  # the fake's own amplitude
 
     def read(self, duration_s: float) -> AudioFrame:
-        return self._frame
-
-    def stop(self) -> None:
-        pass
+        frame = super().read(duration_s)
+        return AudioFrame(frame.samples * self._gain, frame.sample_rate)
 
 
 def _fake_fingerprint_fn(events: list[str]):
@@ -84,9 +70,9 @@ def test_run_live_capture_spike_captures_before_resolving_identity(tmp_path) -> 
             events.append("capture_start")
             super().start()
 
-        def read(self, duration_s):
-            events.append("capture_read")
-            return super().read(duration_s)
+        def stop(self):
+            events.append("capture_stop")
+            super().stop()
 
     class _TrackingAcoustId(InMemoryAcoustIdSource):
         def match(self, fingerprint, duration_s):
@@ -114,7 +100,7 @@ def test_run_live_capture_spike_captures_before_resolving_identity(tmp_path) -> 
         fingerprint_fn=_fake_fingerprint_fn(events),
     )
 
-    assert events == ["capture_start", "capture_read", "fingerprint", "identity_resolve"]
+    assert events == ["capture_start", "capture_stop", "fingerprint", "identity_resolve"]
     assert result is not None
     assert result.identity.mbid == "M-1"
     assert result.identity.level == "acoustid"
@@ -387,7 +373,7 @@ def test_run_live_capture_spike_discards_silent_capture(tmp_path) -> None:
         duration_s=0.05,
         now_playing_source=now_playing,
         live_identity_resolver=LiveIdentityResolver(),
-        capture=_ScriptedCapture(_tone_frame(800, amplitude=0.0001)),
+        capture=_Tone(0.0001),
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=store,
@@ -408,9 +394,8 @@ def test_run_live_capture_spike_discards_silent_capture(tmp_path) -> None:
 
 
 def test_run_live_capture_spike_discards_short_capture(tmp_path) -> None:
-    """#179 AC1/AC2: a capture shorter than the requested window writes no
-    audio-analysis file and is journaled with reason ``short``, even though
-    the buffer isn't silent."""
+    """#179 AC1/AC2: an app that gives no sound for a window writes no
+    audio-analysis file and is journaled with reason ``short``."""
     now_playing = InMemoryNowPlayingSource(
         NowPlayingInfo(title="Cut Off", artist="Unknown", app_id="Spotify.exe")
     )
@@ -421,7 +406,7 @@ def test_run_live_capture_spike_discards_short_capture(tmp_path) -> None:
         duration_s=0.5,
         now_playing_source=now_playing,
         live_identity_resolver=LiveIdentityResolver(),
-        capture=_ScriptedCapture(_tone_frame(800)),  # 0.05s of audio, window is 0.5s
+        capture=_Tone(0.0),
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=store,
@@ -456,7 +441,7 @@ def test_run_live_capture_spike_gate_uses_shared_replay_threshold(tmp_path) -> N
         duration_s=0.05,
         now_playing_source=now_playing,
         live_identity_resolver=LiveIdentityResolver(),
-        capture=_ScriptedCapture(_tone_frame(800, amplitude=0.02)),
+        capture=_Tone(0.02),
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=store,
@@ -470,7 +455,7 @@ def test_run_live_capture_spike_gate_uses_shared_replay_threshold(tmp_path) -> N
         duration_s=0.05,
         now_playing_source=now_playing,
         live_identity_resolver=LiveIdentityResolver(),
-        capture=_ScriptedCapture(_tone_frame(800, amplitude=0.02)),
+        capture=_Tone(0.02),
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=UserStore(root=tmp_path / "second"),
@@ -585,7 +570,7 @@ def test_run_live_capture_spike_does_not_alias_when_capture_is_silent(tmp_path) 
         duration_s=0.05,
         now_playing_source=now_playing,
         live_identity_resolver=live_resolver,
-        capture=_ScriptedCapture(_tone_frame(800, amplitude=0.0001)),
+        capture=_Tone(0.0001),
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult()),
         store=store,
@@ -775,7 +760,7 @@ def test_history_rung_capture_rejected_by_gate_writes_no_alias(tmp_path) -> None
     store = UserStore(root=tmp_path / "participant", pool_root=tmp_path / "pool")
     resolver = LiveIdentityResolver(history_index=_history_index())
 
-    result = _capture(store, resolver, capture=_ScriptedCapture(_tone_frame(800, amplitude=0.0001)))
+    result = _capture(store, resolver, capture=_Tone(0.0001))
 
     assert result is not None and result.outcome == "silent"
     assert not store.pool_aliases_path.exists()
@@ -907,10 +892,9 @@ def test_a_failed_fingerprint_is_journaled_whatever_became_of_the_capture(tmp_pa
         "fingerprint_fn": _failing_fpcalc("no fpcalc"),
         "raw_fingerprint_fn": _failing_fpcalc("no fpcalc"),
     }
-    quiet = _ScriptedCapture(_tone_frame(800, amplitude=0.0001))
-    cut_off = _ScriptedCapture(_tone_frame(400, amplitude=0.5))
+    quiet = _Tone(0.0001)
 
-    for capture in (None, None, quiet, cut_off):
+    for capture in (None, None, quiet):
         _capture(store, LiveIdentityResolver(), capture=capture, **broken)
 
     entries = _journal(store)
@@ -918,9 +902,8 @@ def test_a_failed_fingerprint_is_journaled_whatever_became_of_the_capture(tmp_pa
         ("accepted", "analysed"),
         ("accepted", "already"),
         ("silent", "rms"),
-        ("short", "captured"),
     ]
-    assert [e["fingerprint_error"] for e in entries] == ["RuntimeError: no fpcalc"] * 4
+    assert [e["fingerprint_error"] for e in entries] == ["RuntimeError: no fpcalc"] * 3
 
 
 def test_two_different_fingerprint_failures_are_both_journaled(tmp_path) -> None:

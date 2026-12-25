@@ -4,7 +4,7 @@
 
 The app a friend installs: one window with the terms and one button, then a tray icon. It records whole tracks from the Spotify desktop app and sends their embeddings to the shared base. It is a different program from the owner's tray collector (`desktop_app.py`), which knows his history and his keys and stores under his data root. Code: `track_capture.py` (what is recorded), `friend_app.py` (the two loops, the icon), `friend_window.py` (the terms), `packaging/` (the installer).
 
-**The recording follows the track.** The owner's loop reads the title once and records 120 s of whatever plays (#368). For a base that other people fill, a record has to be the track it is named after:
+**The recording follows the track.** The owner's loop takes a window from wherever he is in a track. For a base that other people fill, a record is the track's beginning (both follow the title with `track_sound.py`, #368):
 
 - it starts only when one playing track gives way to another within 5 s. A resumed track, or one that already plays when the app starts, began at an unknown place and is left alone;
 - it ends when the title changes or the playback stops, and its last 3 s are dropped, since the title change is seen up to a poll late;
