@@ -152,6 +152,7 @@ def test_replay_journal_summary_counts_stream_decode_unavailable_separately_from
             outcome="unavailable",
             started_at="2026-01-01T00:00:00+00:00",
             ended_at="2026-01-01T00:02:00+00:00",
+            reason="gone: Video unavailable",
         ),
     )
 
@@ -163,3 +164,26 @@ def test_replay_journal_summary_counts_stream_decode_unavailable_separately_from
     assert "silent: 1" in out
     assert "stream-decode journal: 1 attempts" in out
     assert "unavailable: 1" in out
+
+
+def test_replay_journal_summary_counts_an_old_temporary_failure_as_decode_failed(tmp_path, capsys):
+    """#341: before it, every failed decode was written ``unavailable``."""
+    path = stream_decode_journal_path(UserStore(root=tmp_path))
+    for reason in ("v: Video unavailable", "ffmpeg decode failed: Server returned 403 Forbidden"):
+        append_replay_journal_entry(
+            path,
+            ReplayJournalEntry(
+                track_id="youtube:v",
+                outcome="unavailable",
+                started_at="2026-01-01T00:00:00+00:00",
+                ended_at="2026-01-01T00:02:00+00:00",
+                reason=reason,
+            ),
+        )
+
+    assert main(["replay-journal-summary", "--data-dir", str(tmp_path)]) == 0
+
+    out = capsys.readouterr().out
+    assert "stream-decode journal: 2 attempts" in out
+    assert "  unavailable: 1\n" in out
+    assert "  decode_failed: 1\n" in out
