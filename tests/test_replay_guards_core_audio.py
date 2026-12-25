@@ -14,10 +14,14 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
+
+import music_intel_mcp
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Core Audio is Windows-only")
 
@@ -92,12 +96,16 @@ def test_the_first_poll_of_a_fresh_process_reads_the_endpoint(tmp_path, caller):
     counted the error as unmuted at every poll. A fresh process is the only
     place the first import can be seen: this one has comtypes loaded already."""
     _default_render_endpoint()  # skips where there is nothing to read
+    # The child does not get pytest's `pythonpath`: without this it would run
+    # whichever checkout is installed.
+    src = str(Path(music_intel_mcp.__file__).resolve().parents[1])
     run = subprocess.run(
         [sys.executable, "-X", "utf8", "-c", _FIRST_POLL, str(tmp_path), caller],
         capture_output=True,
         text=True,
         encoding="utf-8",
         timeout=60,
+        env={**os.environ, "PYTHONPATH": src},
     )
     assert run.returncode == 0, run.stderr
     journal = (tmp_path / "replay_guard_journal.jsonl").read_text(encoding="utf-8")
