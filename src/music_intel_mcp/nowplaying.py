@@ -259,8 +259,8 @@ def _is_resolvable(
 
     ``admission_memo`` caches the verdict per ``(title, artist, app_id)`` for
     the session's lifetime (#145 AC2) — this gate runs on every read (a 5 s
-    poll, or once a second during a capture), not once per track, so without memoization the same browser track would walk
-    the waterfall repeatedly.
+    poll, or once a second during a capture), not once per track, so without
+    memoization the same browser track would walk the waterfall repeatedly.
 
     A rejection caused by a rung error (#326: the waterfall falls through to
     the name level) says nothing about the tab, so it is not memoized as a
