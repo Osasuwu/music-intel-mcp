@@ -7,7 +7,7 @@ module is the decode-side counterpart to ``capture.LoopbackSource``: a
 ``StreamDecodeSource`` Protocol seam with a real yt-dlp-backed implementation
 and an in-memory fake, mirroring that module's
 ``LoopbackSource``/``FakeLoopbackCapture``/``WasapiProcessLoopbackCapture``
-triad so ``decode_and_run_inference`` below is fully testable without
+triad so ``run_stream_decode_capture`` below is fully testable without
 network access or yt-dlp installed.
 
 ``yt-dlp`` is an optional dependency (AC1): imported lazily inside
@@ -43,7 +43,12 @@ from .inference import (
 )
 from .live_pipeline import LiveCaptureOutcome
 from .models import TrackRef
-from .replay_capture import ReplayJournalEntry, append_replay_journal_entry
+from .replay_capture import (
+    RMS_SILENCE_THRESHOLD,
+    ReplayJournalEntry,
+    _rms,
+    append_replay_journal_entry,
+)
 from .shared_store import canonical_track_id
 from .store import CaptureWindow, UserStore
 
@@ -55,14 +60,49 @@ class YtDlpNotInstalledError(RuntimeError):
 
 
 class VideoUnavailableError(RuntimeError):
-    """Raised by a :class:`StreamDecodeSource` when the extractor fails
-    because the video itself is gone -- removed, private, or region-locked
-    (#170 AC2). ``YtDlpStreamDecodeSource`` raises this from a caught
-    ``yt_dlp.utils.DownloadError``; deliberately not distinguished further
-    (removed vs. private vs. region-locked vs. a transient extractor error)
-    since separating those would need parsing yt-dlp's error-message text --
-    unwarranted complexity for a locally-run pilot tool where "the extractor
-    could not get this video" is already the actionable signal."""
+    """Raised by a :class:`StreamDecodeSource` when the video itself cannot be
+    had: removed, private, region-locked, age-gated or members-only (#170 AC2).
+    Final: a later run does not offer the track again. Which failures count is
+    :func:`is_video_gone`'s call (#341)."""
+
+
+class StreamDecodeFailedError(RuntimeError):
+    """Raised by a :class:`StreamDecodeSource` when this attempt failed and says
+    nothing final about the video (#341): ffmpeg could not read the stream, a
+    bot check, a rate limit, the network. A later run offers the track again.
+    Not a :class:`VideoUnavailableError`, so a caller cannot take one for the
+    other."""
+
+
+# Checked first: YouTube words a rate limit and a captcha as "Video unavailable.
+# This content isn't available, try again later", which holds a gone marker too.
+_TEMPORARY_MARKERS = ("try again later", "captcha")
+
+_GONE_MARKERS = (
+    "private video",
+    "video unavailable",
+    "video is unavailable",
+    "video is not available",
+    "has been removed",
+    "no longer available",
+    "available in your country",
+    "confirm your age",
+    "join this channel",
+)
+
+
+def is_video_gone(reason: str | None) -> bool:
+    """Whether a decode failure's text says the video itself cannot be had.
+
+    One classifier for a fresh failure and for a journal line, so ``unavailable``
+    lines written before #341, which mixed both kinds, are read by the same
+    rule. yt-dlp gives no error code, only YouTube's own text. A text that
+    matches nothing is temporary: a wrong "temporary" costs one more attempt a
+    run, a wrong "gone" loses the track."""
+    text = (reason or "").casefold()
+    if any(marker in text for marker in _TEMPORARY_MARKERS):
+        return False
+    return any(marker in text for marker in _GONE_MARKERS)
 
 
 _URL_RE = re.compile(r"https?://\S+")
@@ -88,12 +128,20 @@ def missing_stream_decode_tools() -> list[str]:
     return missing
 
 
+@dataclass
+class DecodedStream(AudioFrame):
+    """A video's decoded audio, with the length YouTube gives for the video;
+    ``None`` when it gives none. :func:`decode_rejection` compares the two."""
+
+    video_duration_s: float | None = None
+
+
 @runtime_checkable
 class StreamDecodeSource(Protocol):
     """decode seam every stream-decode backend (real or fake) implements —
     mirrors ``capture.py``'s ``LoopbackSource`` Protocol."""
 
-    def decode(self, youtube_id: str) -> AudioFrame: ...
+    def decode(self, youtube_id: str) -> DecodedStream: ...
 
 
 class FakeStreamDecodeSource:
@@ -115,13 +163,13 @@ class FakeStreamDecodeSource:
         self.frequency_hz = frequency_hz
         self.decoded_youtube_ids: list[str] = []
 
-    def decode(self, youtube_id: str) -> AudioFrame:
+    def decode(self, youtube_id: str) -> DecodedStream:
         self.decoded_youtube_ids.append(youtube_id)
         n = max(0, int(self.duration_s * self.sample_rate))
         t = np.arange(n) / self.sample_rate
         tone = (0.1 * np.sin(2 * np.pi * self.frequency_hz * t)).astype(np.float32)
         samples = np.repeat(tone.reshape(-1, 1), self.channels, axis=1)
-        return AudioFrame(samples=samples, sample_rate=self.sample_rate)
+        return DecodedStream(samples=samples, sample_rate=self.sample_rate)
 
 
 class YtDlpStreamDecodeSource:
@@ -140,7 +188,7 @@ class YtDlpStreamDecodeSource:
         self.sample_rate = sample_rate
         self.channels = channels
 
-    def decode(self, youtube_id: str) -> AudioFrame:
+    def decode(self, youtube_id: str) -> DecodedStream:
         try:
             import yt_dlp
         except ImportError as exc:
@@ -161,7 +209,10 @@ class YtDlpStreamDecodeSource:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=False)
         except yt_dlp.utils.DownloadError as exc:
-            raise VideoUnavailableError(f"{youtube_id}: {redact_urls(str(exc))}") from exc
+            reason = f"{youtube_id}: {redact_urls(str(exc))}"
+            if is_video_gone(reason):
+                raise VideoUnavailableError(reason) from exc
+            raise StreamDecodeFailedError(reason) from exc
         stream_url = info["url"]
 
         try:
@@ -169,22 +220,20 @@ class YtDlpStreamDecodeSource:
                 stream_url, sample_rate=self.sample_rate, channels=self.channels
             )
         except (subprocess.CalledProcessError, FileNotFoundError, ValueError) as exc:
-            # code review on PR #196: an ffmpeg decode failure (bad stream,
-            # ffmpeg missing) was previously uncaught here and would crash the
-            # whole batch instead of journaling this one track "unavailable"
-            # like the extractor-failure branch above already does -- route
-            # it through the same safe-failure contract (VideoUnavailableError
-            # is caught by run_stream_decode_capture and excluded from
-            # journaled_unavailable_track_ids re-queue). ValueError added in
-            # a follow-up review pass: a googlevideo stream URL that expires
-            # or drops mid-transfer can leave ffmpeg exiting 0 with a
-            # truncated stdout buffer -- _decode_stream_to_pcm's
-            # raw.reshape(-1, channels) raises ValueError in that case, the
-            # same batch-crash failure mode as the subprocess errors above.
-            raise VideoUnavailableError(
+            # Caught so one bad stream is journaled instead of crashing the
+            # batch (PR #196). ValueError: a stream that drops mid-transfer can
+            # leave ffmpeg exiting 0 with a buffer cut inside a sample, which
+            # the reshape refuses. None of these says the video is gone: in the
+            # first offline run (#312) 409 of 527 failures were googlevideo
+            # answering 403 in bursts, and those videos decoded later (#341).
+            raise StreamDecodeFailedError(
                 f"{youtube_id}: ffmpeg decode failed: {_describe_decode_failure(exc)}"
             ) from exc
-        return AudioFrame(samples=samples, sample_rate=self.sample_rate)
+        return DecodedStream(
+            samples=samples,
+            sample_rate=self.sample_rate,
+            video_duration_s=info.get("duration"),
+        )
 
 
 def _describe_decode_failure(exc: Exception) -> str:
@@ -228,25 +277,31 @@ def _decode_stream_to_pcm(stream_url: str, *, sample_rate: int, channels: int) -
     return raw.reshape(-1, channels)
 
 
-def decode_and_run_inference(
-    source: StreamDecodeSource,
-    youtube_id: str,
-    *,
-    embedding_model: AudioEmbeddingModel,
-    classifier: ClassifierModel,
-) -> InferenceResult:
-    """#170 AC1: the seam between stream-decode and ``run_inference`` — the
-    decoded stereo ``AudioFrame``'s samples are passed straight through,
-    unreduced. ``run_inference``'s own frontend (``inference._mel_patches``)
-    already downmixes to mono internally when it needs to; this orchestration
-    must not pre-mix the channels away before that call."""
-    frame = source.decode(youtube_id)
-    return run_inference(
-        frame.samples,
-        sample_rate=frame.sample_rate,
-        embedding_model=embedding_model,
-        classifier=classifier,
-    )
+SHORT_DECODE_TOLERANCE_S = 2.0
+"""How far a decode may fall short of its video. 1,284 decodes of the first
+offline run (#312) were at most 1.03 s shorter than YouTube's own length."""
+
+
+def decode_rejection(
+    frame: AudioFrame, video_duration_s: float | None
+) -> tuple[LiveCaptureOutcome, str] | None:
+    """The outcome and reason of a decode that must not be analysed, or None
+    (#341). Runs on the PCM as decoded, before any gain (INVARIANTS.md, silence
+    gate).
+
+    ``short``: the stream stopped early, since ffmpeg can exit 0 on one; a later
+    run may get the whole track. Checked first, so a cut inside a silent intro
+    is not taken for a silent track. ``silent``: below the replay's own silence
+    gate; final, since the same video decodes to the same silence."""
+    decoded_s = frame.samples.shape[0] / frame.sample_rate
+    if decoded_s == 0:
+        return "short", "decoded no audio"
+    if video_duration_s is not None and video_duration_s - decoded_s > SHORT_DECODE_TOLERANCE_S:
+        return "short", f"decoded {decoded_s:.1f} s of a {video_duration_s:.1f} s video"
+    level = _rms(frame.samples)
+    if not level >= RMS_SILENCE_THRESHOLD:  # not `<`: a NaN level is refused too
+        return "silent", f"decoded RMS {level:.4g} below {RMS_SILENCE_THRESHOLD}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -305,34 +360,36 @@ def run_stream_decode_capture(
 
     Dedup-checks ``store.has_audio_analysis`` first (mirrors #163's pool/root
     exclusion) so an already-analyzed track is skipped without decoding at
-    all. A :class:`VideoUnavailableError` from the source -- a removed,
-    private, or region-locked video -- is caught and journaled as outcome
-    ``"unavailable"`` rather than propagating; the caller sees a result, not
-    an exception, so a batch driver can move on to the next queue item.
-    ``"unavailable"`` is counted separately from every other outcome by the
-    existing generic ``summarize_replay_journal`` (no journal-format change
-    needed) and is excluded from re-queueing via
-    :func:`journaled_unavailable_track_ids` composed into the
-    ``has_audio_analysis`` predicate passed to ``select_replay_queue`` --
-    not a new requeue mechanism (decision ``20c86c53``: #166's silent/short
-    requeue does not apply here)."""
-    if store.has_audio_analysis(track_id):
+    all. A failed decode is journaled rather than propagated; the caller sees a
+    result, not an exception, so a batch driver can move on to the next queue
+    item: ``"unavailable"`` for a video that is gone
+    (:class:`VideoUnavailableError`), ``"decode_failed"`` for an attempt that
+    failed (:class:`StreamDecodeFailedError`, #341). A decode that
+    :func:`decode_rejection` refuses is journaled and not analysed.
+
+    Which outcomes a later run offers again is
+    :func:`journaled_final_track_ids`' rule. Nothing is retried within a run
+    (decision ``20c86c53``: #166's in-loop requeue does not apply here)."""
+
+    def rejected(outcome: LiveCaptureOutcome, reason: str | None) -> StreamDecodeCaptureResult:
         _journal_stream_decode(
-            journal_path, track_id=track_id, outcome="skipped", reason=None, now=now()
+            journal_path, track_id=track_id, outcome=outcome, reason=reason, now=now()
         )
         return StreamDecodeCaptureResult(
-            track_id=track_id, inference=None, analysis_path=None, outcome="skipped"
+            track_id=track_id, inference=None, analysis_path=None, outcome=outcome
         )
+
+    if store.has_audio_analysis(track_id):
+        return rejected("skipped", None)
 
     try:
         frame = source.decode(youtube_id)
-    except VideoUnavailableError as exc:
-        _journal_stream_decode(
-            journal_path, track_id=track_id, outcome="unavailable", reason=str(exc), now=now()
-        )
-        return StreamDecodeCaptureResult(
-            track_id=track_id, inference=None, analysis_path=None, outcome="unavailable"
-        )
+    except (VideoUnavailableError, StreamDecodeFailedError) as exc:
+        outcome = "unavailable" if isinstance(exc, VideoUnavailableError) else "decode_failed"
+        return rejected(outcome, str(exc))
+    rejection = decode_rejection(frame, frame.video_duration_s)
+    if rejection is not None:
+        return rejected(*rejection)
     inference = run_inference(
         frame.samples,
         sample_rate=frame.sample_rate,
@@ -373,7 +430,7 @@ def run_stream_decode_capture(
 def stream_decode_journal_path(store: UserStore) -> Path:
     """Separate from ``replay_capture.replay_journal_path`` (decode-side, not
     loopback-side) so ``summarize_replay_journal``'s ``"requeued"`` handling
-    -- meaningless here, since this path never requeues (see
+    -- meaningless here, since this path never requeues within a run (see
     :func:`process_stream_decode_queue`) -- never mixes with the loopback
     replay journal's own attempts."""
     return store.root / "stream_decode_journal.jsonl"
@@ -394,10 +451,9 @@ def process_stream_decode_queue(
     :func:`run_stream_decode_capture`, one call per track. No requeue logic
     here -- unlike ``replay_capture.process_replay_queue``'s silent/short
     requeue for the loopback path (decision ``20c86c53``: does not apply to
-    stream decode). AC2's "not re-queued" semantics for an ``"unavailable"``
-    outcome are enforced by excluding that track_id from a *future* queue's
-    candidate selection (:func:`journaled_unavailable_track_ids` composed
-    into ``has_audio_analysis``), not by an in-loop retry. A track with no
+    stream decode). Whether a *future* queue offers a track again is decided by
+    :func:`journaled_final_track_ids` composed into ``has_audio_analysis``, so
+    a track that keeps failing costs one attempt per run. A track with no
     ``youtube_id`` was never a decode candidate and is skipped without a
     journal entry."""
     results: list[StreamDecodeCaptureResult] = []
@@ -420,14 +476,14 @@ def process_stream_decode_queue(
     return results
 
 
-def journaled_unavailable_track_ids(journal_path: Path) -> set[str]:
-    """The set of ``track_id``s journaled with outcome ``"unavailable"``
-    (#170 AC2's "not re-queued" clause). A pure read of the JSONL journal --
-    intended to be composed into the ``has_audio_analysis`` predicate passed
-    to ``select_replay_queue``/``replay_queue_coverage``
-    (``replay_queue.py``'s existing injection seam), so an unavailable video
-    is not offered again on a later run without any change to that module's
-    public API."""
+def journaled_final_track_ids(journal_path: Path) -> set[str]:
+    """The ``track_id``s an earlier run settled, not to be offered again (#170
+    AC2): those with a ``"silent"`` line, or an ``"unavailable"`` line whose
+    reason says the video is gone (:func:`is_video_gone`, so a temporary failure
+    journaled as ``"unavailable"`` before #341 is offered again).
+    ``"decode_failed"`` and ``"short"`` are never final. A pure read of the
+    JSONL journal, composed into the ``has_audio_analysis`` predicate passed to
+    ``select_replay_queue``/``replay_queue_coverage``."""
     if not journal_path.exists():
         return set()
     ids: set[str] = set()
@@ -436,6 +492,7 @@ def journaled_unavailable_track_ids(journal_path: Path) -> set[str]:
         if not line:
             continue
         entry = json.loads(line)
-        if entry["outcome"] == "unavailable":
+        gone = entry["outcome"] == "unavailable" and is_video_gone(entry.get("reason"))
+        if gone or entry["outcome"] == "silent":
             ids.add(entry["track_id"])
     return ids

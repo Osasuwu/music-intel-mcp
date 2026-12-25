@@ -56,12 +56,18 @@ from .inference import (
     _power_mel,
 )
 from .models import ListenEvent, TrackRef
-from .replay_capture import RMS_SILENCE_THRESHOLD
+from .replay_capture import _rms
 from .replay_queue import MIN_VALID_PLAYS, _index_events
 from .section_probe import section_probe_dir
 from .shared_store import cache_path, canonical_track_id
 from .store import UserStore, is_participant_root
-from .stream_decode import VideoUnavailableError, redact_urls
+from .stream_decode import (
+    StreamDecodeFailedError,
+    VideoUnavailableError,
+    decode_rejection,
+    is_video_gone,
+    redact_urls,
+)
 
 OFFLINE_SAMPLE_SIZE = 2000
 """Domain doc: "2,000 random tracks from the owner's ≥3-play replay population"."""
@@ -101,7 +107,9 @@ _PATCH_SECONDS = _PATCH_FRAMES * _MEL_HOP_SAMPLES / DISCOGS_EFFNET_SAMPLE_RATE
 ProbeOutcome = str
 """``ok``; ``unmatched`` (no spotify id, duration lookup failed, search failed,
 no results); ``duration_rejected`` (results, none within 2 s); ``unavailable``
-(the decode failed); ``silent`` (the decoded track is below the silence gate)."""
+(the video is gone); ``decode_failed`` (this decode attempt failed, a later run
+tries again); ``short`` (the decode stopped before the video's end, tried again
+too); ``silent`` (the decoded track is below the silence gate)."""
 
 
 # --------------------------------------------------------------------------- #
@@ -560,22 +568,15 @@ def read_offline_journal(store: UserStore) -> dict[str, dict]:
 # drop, a rate limit), so the track itself was never judged.
 _RETRYABLE_REASONS = ("duration_lookup_failed", "search_failed")
 
-# ``unavailable`` reasons that say nothing about the video: ffmpeg could not
-# read the stream (googlevideo answered 403 in bursts during the first full
-# run, 409 of its 527 unavailable tracks, and the videos tried again later
-# decoded), or YouTube asked for a bot check. A removed, private or
-# age-gated video is judged and stays rejected. Matched as substrings so
-# journal lines written before the reason was shortened match too.
-_RETRYABLE_UNAVAILABLE = ("ffmpeg decode failed", "not a bot")
-
 
 def _is_retryable(entry: dict) -> bool:
     reason = str(entry.get("reason") or "")
     if entry.get("outcome") == "unmatched":
         return reason.startswith(_RETRYABLE_REASONS)
     if entry.get("outcome") == "unavailable":
-        return any(marker in reason for marker in _RETRYABLE_UNAVAILABLE)
-    return False
+        # Lines written before #341 journaled a temporary failure this way too.
+        return not is_video_gone(reason)
+    return entry.get("outcome") in ("decode_failed", "short")
 
 
 # --------------------------------------------------------------------------- #
@@ -694,16 +695,12 @@ def _probe_one(
         frame = decoder.decode(match.video_id)
     except VideoUnavailableError as exc:
         return OfflineJournalEntry(track_id, "unavailable", at, reason=str(exc), **found)
-    # Silence gate on the PCM as decoded, before any gain (INVARIANTS.md).
-    raw_rms = float(np.sqrt(np.mean(np.square(frame.samples, dtype=np.float64))))
-    if not raw_rms >= RMS_SILENCE_THRESHOLD:
-        return OfflineJournalEntry(
-            track_id,
-            "silent",
-            at,
-            reason=f"decoded RMS {raw_rms:.4g} below {RMS_SILENCE_THRESHOLD}",
-            **found,
-        )
+    except StreamDecodeFailedError as exc:
+        return OfflineJournalEntry(track_id, "decode_failed", at, reason=str(exc), **found)
+    rejection = decode_rejection(frame, match.duration_s)
+    if rejection is not None:
+        outcome, reason = rejection
+        return OfflineJournalEntry(track_id, outcome, at, reason=reason, **found)
     embeddings = embed_probe_track(frame.samples, frame.sample_rate, embedder)
     save_probe_track(
         offline_track_path(store, track_id),
@@ -715,7 +712,7 @@ def _probe_one(
             "spotify_duration_s": target,
             "youtube_duration_s": match.duration_s,
             "decoded_duration_s": embeddings.duration_s,
-            "input_rms": raw_rms,
+            "input_rms": _rms(frame.samples),
             "sample_rate": DISCOGS_EFFNET_SAMPLE_RATE,
             "mel_hop_samples": _MEL_HOP_SAMPLES,
             "patch_frames": _PATCH_FRAMES,
@@ -732,8 +729,8 @@ def _probe_one(
 # report (offline part)
 
 
-_SEARCHED_OUTCOMES = {"ok", "duration_rejected", "unavailable", "silent"}
-_MATCHED_OUTCOMES = {"ok", "unavailable", "silent"}
+_SEARCHED_OUTCOMES = {"ok", "duration_rejected", "unavailable", "decode_failed", "short", "silent"}
+_MATCHED_OUTCOMES = {"ok", "unavailable", "decode_failed", "short", "silent"}
 
 
 @dataclass

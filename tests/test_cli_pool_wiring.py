@@ -11,6 +11,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import subprocess
+import sys
+import types
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,7 +33,7 @@ from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef
 from music_intel_mcp.replay_queue import MIN_VALID_PLAYS
 from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import UserStore
-from music_intel_mcp.stream_decode import FakeStreamDecodeSource
+from music_intel_mcp.stream_decode import FakeStreamDecodeSource, YtDlpStreamDecodeSource
 
 
 def _userstore_calls(module_path: Path) -> list[int]:
@@ -274,6 +278,41 @@ def test_capture_with_a_pool_writes_the_analysis_to_the_pool_not_the_root(tmp_pa
     # participant root does not -- purging the root cannot lose it.
     assert UserStore(root=tmp_path / "elsewhere", pool_root=pool).has_audio_analysis(key)
     assert not UserStore(root=root).has_audio_analysis(key)
+
+
+def test_a_track_whose_stream_failed_is_decoded_by_the_next_run(tmp_path, monkeypatch):
+    """#341: one 403 answer used to take the track out of every later run."""
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    working_source = _fake_capture_leg(monkeypatch)
+
+    class _YoutubeDL(contextlib.nullcontext):
+        def __init__(self, opts) -> None:
+            super().__init__(self)
+
+        def extract_info(self, url, download=False):
+            return {"url": "https://example.invalid/stream"}
+
+    def _fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b"Server returned 403 Forbidden")
+
+    utils = types.SimpleNamespace(DownloadError=type("DownloadError", (Exception,), {}))
+    with monkeypatch.context() as first_run:
+        first_run.setitem(
+            sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=_YoutubeDL, utils=utils)
+        )
+        first_run.setattr(subprocess, "run", _fail)
+        first_run.setattr(
+            "music_intel_mcp.stream_decode.YtDlpStreamDecodeSource", YtDlpStreamDecodeSource
+        )
+        assert _capture(root, pool) == 0
+    key = canonical_track_id(_TRACK)
+    assert not UserStore(root=root, pool_root=pool).has_audio_analysis(key)
+
+    assert _capture(root, pool) == 0
+
+    assert working_source.decoded_youtube_ids == ["yt1"]
+    assert UserStore(root=root, pool_root=pool).has_audio_analysis(key)
 
 
 def test_a_second_participant_does_not_re_decode_a_pooled_track(tmp_path, monkeypatch):

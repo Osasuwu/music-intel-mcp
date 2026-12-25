@@ -1254,11 +1254,11 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
     -- select the queue via the same AC3 crosswalk-aware selector
     ``_cmd_replay_queue`` uses, print the AC8 coverage ceiling against it,
     then decode+analyze each queued track through the real yt-dlp backend
-    (#170 AC1), journaling every attempt (AC2). A journaled ``"unavailable"``
-    outcome from a prior run is excluded from this run's candidate selection
-    via :func:`journaled_unavailable_track_ids` composed into
-    ``has_audio_analysis`` -- not re-queued (AC2), and not requeued in-loop
-    either (:func:`process_stream_decode_queue`'s own docstring)."""
+    (#170 AC1), journaling every attempt (AC2). A track a prior run settled is
+    excluded from this run's candidate selection via
+    :func:`journaled_final_track_ids` composed into ``has_audio_analysis``;
+    one whose decode failed for a temporary reason is offered again (#341).
+    Nothing is requeued in-loop (:func:`process_stream_decode_queue`)."""
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .replay_queue import (
         COVERAGE_TARGET,
@@ -1268,7 +1268,7 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
     )
     from .stream_decode import (
         YtDlpStreamDecodeSource,
-        journaled_unavailable_track_ids,
+        journaled_final_track_ids,
         process_stream_decode_queue,
         stream_decode_journal_path,
     )
@@ -1282,10 +1282,10 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
         resolve_mbid=lambda t: resolver.resolve(t).mbid,
     )
     journal_path = stream_decode_journal_path(store)
-    unavailable_ids = journaled_unavailable_track_ids(journal_path)
+    final_ids = journaled_final_track_ids(journal_path)
 
     def has_audio_analysis(key: str) -> bool:
-        return store.has_audio_analysis(key) or key in unavailable_ids
+        return store.has_audio_analysis(key) or key in final_ids
 
     ceiling_report = measure_coverage_ceiling(
         events,

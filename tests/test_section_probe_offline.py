@@ -7,6 +7,9 @@ the decoder, the duration lookup and the embedder are fakes."""
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import types
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
@@ -33,7 +36,7 @@ from music_intel_mcp.section_probe_offline import (
     variant_spans,
 )
 from music_intel_mcp.store import UserStore
-from music_intel_mcp.stream_decode import VideoUnavailableError
+from music_intel_mcp.stream_decode import VideoUnavailableError, YtDlpStreamDecodeSource
 
 SR = 16000
 
@@ -73,7 +76,7 @@ class FakeDecoder:
     def decode(self, youtube_id: str) -> AudioFrame:
         self.decoded.append(youtube_id)
         if youtube_id in self.unavailable:
-            raise VideoUnavailableError(f"{youtube_id}: gone")
+            raise VideoUnavailableError(f"{youtube_id}: Video unavailable")
         return self.frames[youtube_id]
 
 
@@ -358,7 +361,7 @@ def test_run_journals_every_rejected_track_with_its_reason(tmp_path):
     assert no_id["outcome"] == "unmatched"
     assert no_id["reason"] == "no_spotify_id"
     assert by_track["spotify:eee"]["outcome"] == "unavailable"
-    assert "gone" in by_track["spotify:eee"]["reason"]
+    assert by_track["spotify:eee"]["reason"] == "ytE: Video unavailable"
     assert by_track["spotify:fff"]["outcome"] == "silent"
     for line in by_track.values():
         if line["outcome"] != "ok":
@@ -401,6 +404,26 @@ def test_quiet_decode_is_silent_by_its_raw_level_before_any_gain(tmp_path):
     by_track = {line["track_id"]: line for line in _journal(store)}
     assert by_track["spotify:aaa"]["outcome"] == "silent"
     assert not offline_track_path(store, "spotify:aaa").exists()
+
+
+def test_a_decode_shorter_than_its_video_is_short_and_probed_again(tmp_path):
+    # ytA is a 31.5 s video: 5 s of it is a stream that stopped early
+    store, search, decoder, durations = _probe_world(tmp_path)
+    whole = decoder.frames["ytA"]
+    decoder.frames["ytA"] = AudioFrame(samples=_tone(5.0), sample_rate=SR)
+    _run(store, search, decoder, durations)
+
+    assert read_offline_journal(store)["spotify:aaa"]["outcome"] == "short"
+    assert not offline_track_path(store, "spotify:aaa").exists()
+    report = offline_report(store)
+    assert (report.searched, report.matched) == (5, 3)  # the video was found all the same
+
+    search.queries.clear()
+    decoder.frames["ytA"] = whole
+    _run(store, search, decoder, durations)
+
+    assert search.queries == ["Band A Song A"]
+    assert read_offline_journal(store)["spotify:aaa"]["outcome"] == "ok"
 
 
 def test_rerun_probes_only_the_tracks_missing_from_the_journal(tmp_path):
@@ -502,7 +525,7 @@ class _ScriptedDecoder(FakeDecoder):
         "ytA: ERROR: [youtube] ytA: Sign in to confirm you\u2019re not a bot.",
     ],
 )
-def test_rerun_retries_a_stream_failure_but_not_a_gone_video(tmp_path, reason):
+def test_rerun_retries_an_old_unavailable_line_for_a_stream_failure(tmp_path, reason):
     store, search, decoder, durations = _probe_world(tmp_path)
     scripted = _ScriptedDecoder(decoder.frames, failing="ytA", reason=reason)
     _run(store, search, scripted, durations)
@@ -513,12 +536,51 @@ def test_rerun_retries_a_stream_failure_but_not_a_gone_video(tmp_path, reason):
     scripted.fixed = True
     _run(store, search, scripted, durations)
 
-    # only the stream failure is probed again; ytE ("gone") stays rejected
+    # only the stream failure is probed again; ytE (gone) stays rejected
     assert search.queries == ["Band A Song A"]
     assert scripted.decoded == ["ytA"]
     last = read_offline_journal(store)
     assert last["spotify:aaa"]["outcome"] == "ok"
     assert last["spotify:eee"]["outcome"] == "unavailable"
+
+
+def test_a_temporary_decode_failure_is_journaled_apart_and_probed_again(tmp_path, monkeypatch):
+    store, search, decoder, durations = _probe_world(tmp_path)
+    source = YtDlpStreamDecodeSource(sample_rate=SR)
+
+    def _fail(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, "ffmpeg", stderr=b"Server returned 403 Forbidden")
+
+    class _YoutubeDL:
+        def __init__(self, opts) -> None: ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc_info):
+            return False
+
+        def extract_info(self, url, download=False):
+            return {"url": "https://example.invalid/stream"}
+
+    class _FirstRun(FakeDecoder):
+        def decode(self, youtube_id: str) -> AudioFrame:
+            return source.decode(youtube_id) if youtube_id == "ytA" else super().decode(youtube_id)
+
+    utils = types.SimpleNamespace(DownloadError=type("DownloadError", (Exception,), {}))
+    monkeypatch.setitem(
+        sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=_YoutubeDL, utils=utils)
+    )
+    monkeypatch.setattr(subprocess, "run", _fail)
+    _run(store, search, _FirstRun(decoder.frames, unavailable={"ytE"}), durations)
+    assert read_offline_journal(store)["spotify:aaa"]["outcome"] == "decode_failed"
+    report = offline_report(store)
+    assert (report.searched, report.matched) == (5, 3)  # the video was found all the same
+
+    search.queries.clear()
+    _run(store, search, decoder, durations)
+
+    assert search.queries == ["Band A Song A"]
+    assert read_offline_journal(store)["spotify:aaa"]["outcome"] == "ok"
 
 
 def test_report_redacts_stream_urls_in_rejection_reasons(tmp_path):
