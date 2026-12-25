@@ -13,6 +13,8 @@ live run died with an access violation in ``_ctypes.pyd``, writing nothing.
 from __future__ import annotations
 
 import gc
+import json
+import subprocess
 import sys
 
 import pytest
@@ -59,3 +61,46 @@ def test_an_activated_interface_holds_exactly_one_reference(name):
     gc.collect()
     # Exact: a freed object reads back garbage, which a ">= 1" would accept.
     assert _refs(watcher) == before - 1
+
+
+_FIRST_POLL = """
+import sys
+from pathlib import Path
+from music_intel_mcp.replay_guards import (
+    BoundedReader,
+    build_replay_guards,
+    com_thread_scope,
+    read_render_peaks,
+)
+from music_intel_mcp.store import UserStore
+
+if sys.argv[2] == "caller-multithreaded":
+    scope = com_thread_scope()
+    scope.__enter__()
+assert "comtypes" not in sys.modules, "the premise: nothing has imported comtypes yet"
+build_replay_guards(UserStore(Path(sys.argv[1])), browser_app_id="Chrome")()
+BoundedReader(read_render_peaks, name="render peaks", thread_scope=com_thread_scope)()
+"""
+
+
+@pytest.mark.parametrize("caller", ["caller-plain", "caller-multithreaded"])
+def test_the_first_poll_of_a_fresh_process_reads_the_endpoint(tmp_path, caller):
+    """The guards' reads work when nothing imported comtypes before them (#354).
+
+    comtypes initialises COM for the thread that first imports it. On a guard
+    worker, already multithreaded, that import raised, and the audibility check
+    counted the error as unmuted at every poll. A fresh process is the only
+    place the first import can be seen: this one has comtypes loaded already."""
+    _default_render_endpoint()  # skips where there is nothing to read
+    run = subprocess.run(
+        [sys.executable, "-X", "utf8", "-c", _FIRST_POLL, str(tmp_path), caller],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    journal = (tmp_path / "replay_guard_journal.jsonl").read_text(encoding="utf-8")
+    checks = [r for r in map(json.loads, journal.splitlines()) if r["guard"] == "audibility"]
+    assert len(checks) == 1
+    assert "read error" not in checks[0]["reason"]
