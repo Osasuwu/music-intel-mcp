@@ -42,6 +42,7 @@ class ModelFile:
     sha256: str
 
 
+# Hashes of the files as the publisher served them on 2026-12-25.
 MODEL_FILES: tuple[ModelFile, ...] = (
     ModelFile(
         "discogs-effnet-bsdynamic-1.onnx",
@@ -51,17 +52,17 @@ MODEL_FILES: tuple[ModelFile, ...] = (
     ModelFile(
         "discogs-effnet-bsdynamic-1.json",
         f"{_EFFNET_URL}/discogs-effnet-bsdynamic-1.json",
-        "0" * 64,
+        "a2e85b2e7372d5f8e0f35bdd6aeae1139f101087d183d0b2fb60b0ea0f01a0ff",
     ),
     ModelFile(
         "mtg_jamendo_top50tags-discogs-effnet-1.onnx",
         f"{_TOP50_URL}/mtg_jamendo_top50tags-discogs-effnet-1.onnx",
-        "0" * 64,
+        "4a02efe69b4b8e64cfcbe2025f6e7307377cae9e8b6d766b9e12148ca69beac6",
     ),
     ModelFile(
         "mtg_jamendo_top50tags-discogs-effnet-1.json",
         f"{_TOP50_URL}/mtg_jamendo_top50tags-discogs-effnet-1.json",
-        "0" * 64,
+        "379441a7b9a857c0b0eab0bd5115fd2c845009b25a0a6cc80494ac57eaa15d61",
     ),
 )
 
