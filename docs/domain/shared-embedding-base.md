@@ -9,7 +9,7 @@ A **shared base** is one Postgres project that holds track-level embeddings from
 **What reads it.** Nothing yet. Three things keep the collection usable for a reader that does not exist:
 
 - every record names its window, so records of different windows are never mixed (#313);
-- a friend's PC keeps an embedding of every ~20 s of the track, so that another window (#312) can be computed there later without listening again;
+- the friend's app (a later PR) keeps an embedding of every ~20 s of the track on their PC, so that another window (#312) can be computed there without listening again;
 - before the first friend starts, the owner's own live captures are compared with his replay captures of the same tracks.
 
 ### One record

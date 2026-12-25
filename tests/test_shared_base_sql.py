@@ -7,12 +7,13 @@ import base64
 import re
 
 import numpy as np
-import psycopg
 import pytest
 
 from music_intel_mcp.inference import EMBEDDING_SPACE_VERSION
 from music_intel_mcp.shared_base import encode_embedding, encode_fingerprint
 from music_intel_mcp.shared_base_owner import CODE_ALPHABET, CODE_LENGTH, code_hash, new_code
+
+psycopg = pytest.importorskip("psycopg")
 
 
 @pytest.fixture
@@ -212,6 +213,13 @@ def test_too_many_records_in_one_call_are_an_error(base):
     assert len(base.send(code, *[record(str(i), seed=i) for i in range(50)])) == 50
     with pytest.raises(psycopg.errors.InvalidParameterValue, match="at most 50"):
         base.send(code, *[record(str(i), seed=i) for i in range(51)])
+
+
+def test_the_owner_cannot_delete_his_own_records_with_a_friends_call(base):
+    base.send(base.owner, record("mine"))
+    with pytest.raises(psycopg.errors.InsufficientPrivilege, match="not allowed"):
+        base.call("shared_forget", p_code=base.owner)
+    assert len(base.rows()) == 1
 
 
 def test_forget_deletes_what_this_friend_sent_and_ends_the_code(base):

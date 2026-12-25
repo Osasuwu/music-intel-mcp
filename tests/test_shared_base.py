@@ -245,6 +245,25 @@ def test_a_quota_stops_the_pass_and_loses_nothing(online, tmp_path):
     assert len(online.rows()) == 5
 
 
+def test_a_pass_ends_at_the_first_later(tmp_path):
+    store = UserStore(root=tmp_path)
+    for i in range(3):
+        capture(store, f"name:song {i}\x1fartist", seed=i)
+
+    class Full:
+        calls = 0
+
+        def contribute(self, records, *, app_version):
+            self.calls += 1
+            return [Verdict("later", "full")] * len(records)
+
+    base = Full()
+    report = send_pending(
+        base, SentLedger(tmp_path / "sent.jsonl"), items(store), app_version="1.0", batch=1
+    )
+    assert (base.calls, report.taken, report.waiting) == (1, 0, "full")
+
+
 def test_a_refused_record_is_offered_again_by_the_next_version_only(tmp_path):
     store = UserStore(root=tmp_path)
     capture(store)

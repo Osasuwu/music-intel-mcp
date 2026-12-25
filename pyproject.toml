@@ -83,7 +83,8 @@ dev = [
   # A real Postgres for the shared embedding base's schema (#265): its rules are
   # SQL, so a Python double of them would test the double. The server comes
   # inside the wheel, nothing has to be installed or started beside pytest.
-  "pgserver>=0.1.4",
+  # There is no wheel past Python 3.12: those tests are skipped there, CI runs them.
+  "pgserver>=0.1.4; python_version < '3.13'",
   "psycopg[binary]>=3.2",
 ]
 # Production shared-metadata store. Network-only (SupabaseSharedStore); CI uses

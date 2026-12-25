@@ -1,4 +1,8 @@
-"""A real Postgres with the shared embedding base in it (#265)."""
+"""A real Postgres with the shared embedding base in it (#265).
+
+Its wheel ends at Python 3.12, which is what CI runs. On a newer Python the tests
+that need the server are skipped.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +11,6 @@ import re
 from pathlib import Path
 
 import httpx
-import psycopg
 import pytest
 
 from music_intel_mcp.shared_base_owner import code_hash, new_code
@@ -17,8 +20,7 @@ SCHEMA = Path(__file__).resolve().parents[1] / "supabase" / "shared_base" / "sch
 
 @pytest.fixture(scope="session")
 def shared_base_pg(tmp_path_factory):
-    import pgserver
-
+    pgserver = pytest.importorskip("pgserver")
     server = pgserver.get_server(tmp_path_factory.mktemp("pg"))
     yield server
     server.cleanup()
@@ -27,7 +29,7 @@ def shared_base_pg(tmp_path_factory):
 class SharedBaseServer:
     """One freshly applied base."""
 
-    def __init__(self, admin: psycopg.Connection, owner: str) -> None:
+    def __init__(self, admin, owner: str) -> None:
         self.admin = admin
         self.owner = owner
         self.requests: list[httpx.Request] = []
@@ -48,6 +50,8 @@ class SharedBaseServer:
     def answer(self, request: httpx.Request) -> httpx.Response:
         """As Supabase's REST endpoint: ``POST /rest/v1/rpc/<function>``, the
         arguments as a JSON object, a Postgres error as its SQLSTATE."""
+        import psycopg
+
         self.requests.append(request)
         prefix = "/rest/v1/rpc/"
         assert request.method == "POST" and request.url.path.startswith(prefix)
@@ -77,6 +81,8 @@ class SharedBaseServer:
 
 @pytest.fixture
 def shared_base(shared_base_pg, request):
+    import psycopg
+
     name = re.sub(r"\W", "_", request.node.name.lower())[:50]
     uri = shared_base_pg.get_uri()
     with psycopg.connect(uri, autocommit=True) as root:
