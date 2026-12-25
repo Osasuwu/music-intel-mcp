@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -22,12 +23,14 @@ from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.nowplaying import (
     InMemoryNowPlayingSource,
     NowPlayingInfo,
+    SmtcNowPlayingSource,
     _app_stem,
     _classify_app,
     _select_now_playing,
     _SmtcCandidate,
     resolve_now_playing,
 )
+from tests._fake_smtc import FakeSession, install
 
 
 # AC4: track correctly identified via now-playing metadata -> identity waterfall.
@@ -498,6 +501,91 @@ def test_select_now_playing_reports_an_outage_rejection_once_but_keeps_retrying(
 
     assert search.calls == 3
     assert len(drops) == 1
+
+
+def _smtc(monkeypatch, tmp_path, *sessions: FakeSession) -> tuple[SmtcNowPlayingSource, list[str]]:
+    """The production source over ``sessions``, and every process lookup it makes."""
+    install(monkeypatch, list(sessions))
+    lookups: list[str] = []
+
+    def lookup(app_id: str) -> int | None:
+        lookups.append(app_id)
+        return 40 + len(lookups) if len(lookups) > 1 else None
+
+    monkeypatch.setattr(np_module, "_process_id_for_app", lookup)
+    source = SmtcNowPlayingSource(
+        identity_resolver=LiveIdentityResolver(),
+        replay_browser=lambda: None,
+        drop_log_path=tmp_path / "drops.jsonl",
+    )
+    return source, lookups
+
+
+def test_the_apps_process_is_looked_up_once_per_track(monkeypatch, tmp_path):
+    """#368: a capture asks every second. A lookup that found nothing is repeated."""
+    session = FakeSession("Spotify.exe", "One", "Artist")
+    source, lookups = _smtc(monkeypatch, tmp_path, session)
+
+    assert [source.current().process_id for _ in range(3)] == [None, 42, 42]
+
+    session.show("Two", "Artist")
+
+    assert (source.current().title, source.current().process_id) == ("Two", 43)
+    assert len(lookups) == 3
+
+
+@pytest.mark.parametrize(("refusals", "answers"), [(2, True), (3, False)])
+def test_a_media_session_that_refuses_a_call_is_asked_three_times(
+    monkeypatch, tmp_path, refusals, answers
+):
+    session = FakeSession("Spotify.exe", "One", "Artist")
+    source, _ = _smtc(monkeypatch, tmp_path, session)
+    monkeypatch.setattr(np_module.time, "sleep", lambda _s: None)
+    session.refusals = refusals
+
+    if answers:
+        assert source.current().title == "One"
+    else:
+        with pytest.raises(OSError, match="changing tracks"):
+            source.current()
+
+
+def test_a_dropped_track_is_written_down_once(monkeypatch, tmp_path):
+    sessions = [FakeSession("MSEdge", "Song", "Artist"), FakeSession("MSEdge.App", "Talk", "Host")]
+    source, _ = _smtc(monkeypatch, tmp_path, *sessions)
+
+    assert [source.current() for _ in range(3)] == [None] * 3
+
+    lines = (tmp_path / "drops.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["title"] for line in lines] == ["Song", "Talk"]
+
+
+def test_one_app_playing_two_things_at_once_is_not_recorded():
+    """#368: a browser tab and an installed web app share a process tree, so a
+    capture would hold both sounds under one name."""
+
+    def playing(title: str, app_id: str) -> _SmtcCandidate:
+        info = NowPlayingInfo(title=title, artist="Artist", app_id=app_id)
+        return _SmtcCandidate(info=info, is_playing=True)
+
+    web_app, tab = playing("Song", "MSEdge.UserData.Default"), playing("Talk", "MSEdge")
+    other = playing("Tune", "Firefox")
+    everything = LiveIdentityResolver(
+        history_index=SpotifyHistoryIndex.from_events(
+            ListenEvent(
+                played_at="2026-01-01T00:00:00+00:00",
+                source="spotify_extended",
+                track=TrackRef(spotify_id=title, name=title, artist="Artist"),
+            )
+            for title in ("Song", "Talk", "Tune")
+        )
+    )
+
+    assert _select_now_playing([web_app], resolver=everything) is web_app.info
+    drops = []
+    both = [web_app, tab, other]
+    assert _select_now_playing(both, resolver=everything, on_drop=drops.append) is other.info
+    assert drops == [web_app.info, tab.info]
 
 
 def test_await_drains_an_operation_that_is_not_a_coroutine():

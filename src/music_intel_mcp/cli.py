@@ -95,7 +95,7 @@ from .live_identity import (
     SpotifyHistoryIndex,
     TitleArtistYoutubeIndex,
 )
-from .live_pipeline import run_live_capture_spike
+from .live_pipeline import DISCARDED_OUTCOMES, run_live_capture_spike
 from .mb_dump import build_artist_mbid_tsv, build_isrc_mbid_tsv
 from .models import ListenEvent
 from .replay_queue import DEFAULT_REPLAY_QUEUE_CAP, MIN_VALID_PLAYS
@@ -804,21 +804,18 @@ def _cmd_capture_spike(args: argparse.Namespace) -> int:
     live smoke session, not something CI exercises."""
     from .capture import WasapiProcessLoopbackCapture
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
-    from .nowplaying import (
-        DEFAULT_DROP_LOG_FILENAME,
-        InMemoryNowPlayingSource,
-        SmtcNowPlayingSource,
-    )
+    from .nowplaying import DEFAULT_DROP_LOG_FILENAME, SmtcNowPlayingSource
     from .replay_presence import running_replay_browser
     from .store import resolve_data_root
 
     live_resolver = _build_live_resolver(args)
     root = resolve_data_root(args.data_dir)
-    now_playing = SmtcNowPlayingSource(
+    source = SmtcNowPlayingSource(
         identity_resolver=live_resolver,
         replay_browser=lambda: running_replay_browser(root),
         drop_log_path=root / DEFAULT_DROP_LOG_FILENAME,
-    ).current()
+    )
+    now_playing = source.current()
     if now_playing is None:
         print("nothing is currently playing (SMTC reports no active session)")
         return 1
@@ -837,7 +834,8 @@ def _cmd_capture_spike(args: argparse.Namespace) -> int:
 
     result = run_live_capture_spike(
         duration_s=args.duration,
-        now_playing_source=InMemoryNowPlayingSource(now_playing),
+        now_playing_source=source,
+        now_playing=now_playing,
         live_identity_resolver=live_resolver,
         capture=capture,
         embedding_model=DiscogsEffnetOnnxModel(),
@@ -848,7 +846,7 @@ def _cmd_capture_spike(args: argparse.Namespace) -> int:
     if result is None:
         print("nothing playing by the time capture ran")
         return 1
-    if result.outcome in ("silent", "short"):
+    if result.outcome in DISCARDED_OUTCOMES:
         print(f"discarded capture ({result.outcome}): no audio-analysis file written")
         return 1
 
@@ -882,7 +880,7 @@ def _cmd_capture_loop(args: argparse.Namespace) -> int:
         if result is None:
             print(f"skipped: {now_playing.artist} - {now_playing.title} (nothing to capture)")
             return
-        if result.outcome in ("silent", "short"):
+        if result.outcome in DISCARDED_OUTCOMES:
             print(
                 f"discarded ({result.outcome}): {now_playing.artist} - {now_playing.title} "
                 "(no audio-analysis file written)"
@@ -894,7 +892,8 @@ def _cmd_capture_loop(args: argparse.Namespace) -> int:
         )
 
     def on_error(now_playing, exc: Exception) -> None:
-        print(f"error on '{now_playing.artist} - {now_playing.title}': {exc}")
+        track = f"{now_playing.artist} - {now_playing.title}" if now_playing else "now playing"
+        print(f"error on '{track}': {exc}")
 
     print(f"capture-loop running (poll every {args.poll_interval}s, Ctrl+C to stop)...")
     try:

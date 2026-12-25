@@ -1,15 +1,14 @@
 """Captures whole tracks from the Spotify desktop app, one recording per track
 (the friends' collector, #265).
 
-The owner's loop (``continuous_capture.py``) reads the title once and then
-records 120 s, whatever plays by then. For a base that other people fill, a
-record has to be the track it is named after, so here the recording follows
-the track:
+The owner's loop (``continuous_capture.py``) takes a window from wherever he
+is in a track. For a base that other people fill, a record is the track's
+beginning, so here the recording follows the whole track:
 
 - it begins only when one playing track gives way to another. A track that is
   resumed, or already plays when the app starts, began at an unknown place;
 - it ends when the title changes or the playback stops, and what was read last
-  is dropped, because it may belong to the next track;
+  is dropped, because it may belong to the next track (``track_sound.py``);
 - under :data:`WINDOW_S` nothing is kept, over :data:`MAX_TRACK_S` neither:
   that is a podcast or a mix, not a track.
 
@@ -23,6 +22,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -36,6 +36,7 @@ from .live_identity import ProvenanceSidecar, normalize_track_name
 from .replay_capture import RMS_SILENCE_THRESHOLD, _rms
 from .shared_base import EMBEDDING_DIMS
 from .store import CaptureWindow, UserStore, record_filename
+from .track_sound import TrackLost, track_sound
 
 log = logging.getLogger(__name__)
 
@@ -45,14 +46,10 @@ BLOCK_S = 20.48
 """Ten mel patches. An embedding of each block of the track stays on this PC,
 so that another window (#312) can be put together without listening again."""
 MAX_TRACK_S = 15 * 60.0
-TAIL_S = 3.0
-"""Dropped at the end: a title change is seen up to a poll late."""
-READ_S = 1.0
 POLL_S = 1.0
 MAX_GAP_S = 5.0
 """The longest pause between two tracks that still counts as one giving way to
 the other."""
-_MAX_EMPTY_READS = 3
 _PATCH_BATCH = 8
 
 
@@ -95,55 +92,49 @@ def _block_embedding(pcm: np.ndarray, sample_rate: int, embed: Embed) -> np.ndar
 
 
 def record_track(
-    capture: LoopbackSource, still_playing: Callable[[], bool], embed: Embed
+    capture: LoopbackSource, lost: Callable[[], str | None], embed: Embed
 ) -> RecordedTrack:
     """Record until the track is over. Raises :class:`NotRecorded` when what
     was recorded is not a whole window of one track."""
     window: np.ndarray | None = None
     blocks: list[np.ndarray] = []
     chunks: list[np.ndarray] = []  # all of it until the window is cut, then the uncut rest
-    total = 0  # samples read since the start
+    total = 0  # samples that are surely this track's
     cut = 0  # samples already embedded as blocks
-    empty_reads = 0
+    heard_s = 0.0
     rate = 0
 
-    capture.start()
     try:
-        while True:
-            frame = capture.read(READ_S)
-            rate = frame.sample_rate
-            if not still_playing():
-                break
-            if len(frame.samples) < READ_S * rate / 2:
-                # The app says it plays and gives no sound: it is muted by
-                # Windows, or plays on another device.
-                empty_reads += 1
-                if total or empty_reads == _MAX_EMPTY_READS:
-                    break
-                continue
-            chunks.append(frame.samples)
-            total += len(frame.samples)
-            if total > MAX_TRACK_S * rate:
-                raise NotRecorded("too long")
-
-            sure = total - int(TAIL_S * rate)
-            if window is None:
-                if sure < WINDOW_S * rate:
+        with closing(track_sound(capture, lost, max_soundless_reads=None)) as sound:
+            for frame in sound:
+                if frame is None:
+                    # The app says it plays and gives no sound: it is muted by
+                    # Windows, or plays on another device.
+                    if total:
+                        break
                     continue
-                window = np.concatenate(chunks)[: int(WINDOW_S * rate)]
-                # Before any embedding, which scales the volume away.
-                if _rms(window) < RMS_SILENCE_THRESHOLD:
-                    raise NotRecorded("too quiet")
-            block = int(BLOCK_S * rate)
-            while sure - cut >= block:
-                rest = np.concatenate(chunks)
-                blocks.append(_block_embedding(rest[:block], rate, embed))
-                chunks = [rest[block:]]
-                cut += block
-    finally:
-        capture.stop()
+                rate = frame.sample_rate
+                chunks.append(frame.samples)
+                total += len(frame.samples)
+                if total > MAX_TRACK_S * rate:
+                    raise NotRecorded("too long")
+                if window is None:
+                    if total < WINDOW_S * rate:
+                        continue
+                    window = np.concatenate(chunks)[: int(WINDOW_S * rate)]
+                    # Before any embedding, which scales the volume away.
+                    if _rms(window) < RMS_SILENCE_THRESHOLD:
+                        raise NotRecorded("too quiet")
+                block = int(BLOCK_S * rate)
+                while total - cut >= block:
+                    rest = np.concatenate(chunks)
+                    blocks.append(_block_embedding(rest[:block], rate, embed))
+                    chunks = [rest[block:]]
+                    cut += block
+    except TrackLost as exc:
+        heard_s = exc.heard_s
 
-    if not total:
+    if not total and not heard_s:
         raise NotRecorded("no sound")
     if window is None:
         raise NotRecorded("too short")
@@ -208,7 +199,9 @@ class TrackCollector:
         capture = self._playback.open_capture(track)
         if capture is None:
             raise NotRecorded("no process")
-        recorded = record_track(capture, lambda: self._still(track), self._embed)
+        recorded = record_track(
+            capture, lambda: None if self._still(track) else "the track is over", self._embed
+        )
         if not self._active():
             raise NotRecorded("paused")
         self._save(key, track, recorded)
