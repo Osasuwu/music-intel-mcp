@@ -794,7 +794,8 @@ def offline_report(store: UserStore) -> OfflineReport:
     )
 
 
-def format_offline_report(report: OfflineReport) -> str:
+def format_offline_report(report: OfflineReport, *, aggregates_only: bool = False) -> str:
+    """``aggregates_only`` leaves out the rejected tracks' ids and reasons."""
     lines = ["section probe -- offline stage"]
     sampled = "?" if report.sampled is None else str(report.sampled)
     lines.append(f"  journaled: {report.journaled} of {sampled} sampled tracks")
@@ -812,13 +813,15 @@ def format_offline_report(report: OfflineReport) -> str:
         )
     for outcome, count in sorted(report.outcomes.items()):
         lines.append(f"    {outcome}: {count}")
+    if aggregates_only:
+        return "\n".join(lines)
     if report.rejected:
         lines.append("  rejected tracks:")
         for entry in report.rejected:
             reason = redact_urls(str(entry.get("reason") or ""))
             lines.append(f"    {entry['track_id']} -- {entry['outcome']} -- {reason}")
     lines.append(
-        "  not computed yet: window variants, ceilings and baselines, the decision rule, "
-        "H3-H6, transfer and route equivalence (#312, later PRs)"
+        "  the window decision (variants, baselines, criteria, H3-H6): run with --windows. "
+        "Not built yet: the live stage with transfer and route equivalence (#312)"
     )
     return "\n".join(lines)
