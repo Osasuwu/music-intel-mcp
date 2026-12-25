@@ -22,9 +22,10 @@ invariant this is an explicitly-documented proxy, not real metadata.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 
 from .models import ListenEvent, TrackRef
 from .shared_store import canonical_track_id
@@ -92,12 +93,13 @@ def _candidates(
     min_valid_plays: int,
     has_audio_analysis: Callable[[str], bool],
     resolve_mbid: Callable[[TrackRef], str | None] | None = None,
+    settled: Collection[str] = frozenset(),
 ) -> list[_Candidate]:
     counts, reps, earliest_year = _index_events(events)
 
     candidates: list[_Candidate] = []
     for cid, count in counts.items():
-        if count < min_valid_plays:
+        if count < min_valid_plays or cid in settled:
             continue
         track = reps[cid]
         if has_audio_analysis(_analysis_key(track, cid, resolve_mbid)):
@@ -139,19 +141,31 @@ def select_replay_queue(
     min_valid_plays: int = MIN_VALID_PLAYS,
     cap: int = DEFAULT_REPLAY_QUEUE_CAP,
     resolve_mbid: Callable[[TrackRef], str | None] | None = None,
+    settled: Collection[str] = frozenset(),
+    failed_attempts: Mapping[str, int] = MappingProxyType({}),
 ) -> list[TrackRef]:
     """The pilot replay queue: >=``min_valid_plays`` valid plays on the
     canonical key, minus tracks already analyzed (pool or root), stratified
     by artist/year-proxy and capped at ``cap`` (#163). ``resolve_mbid`` bridges
     history-import tracks (see ``_analysis_key``) to the mbid-keyed analysis
-    store when supplied."""
+    store when supplied.
+
+    ``settled`` and ``failed_attempts`` are what earlier runs journaled, by
+    canonical track id (#341): a settled track is left out, and the cap is
+    filled from the tracks with the fewest failed attempts first."""
     candidates = _candidates(
         list(events),
         min_valid_plays=min_valid_plays,
         has_audio_analysis=has_audio_analysis,
         resolve_mbid=resolve_mbid,
+        settled=settled,
     )
-    selected = _stratify_and_cap(candidates, cap=cap)
+    by_failures: dict[int, list[_Candidate]] = defaultdict(list)
+    for candidate in candidates:
+        by_failures[failed_attempts.get(candidate.cid, 0)].append(candidate)
+    selected: list[_Candidate] = []
+    for failures in sorted(by_failures):
+        selected += _stratify_and_cap(by_failures[failures], cap=cap - len(selected))
     return [candidate.track for candidate in selected]
 
 
@@ -213,6 +227,8 @@ def replay_queue_coverage(
     min_valid_plays: int = MIN_VALID_PLAYS,
     cap: int = DEFAULT_REPLAY_QUEUE_CAP,
     resolve_mbid: Callable[[TrackRef], str | None] | None = None,
+    settled: Collection[str] = frozenset(),
+    failed_attempts: Mapping[str, int] = MappingProxyType({}),
 ) -> ReplayQueueStats:
     events = list(events)
     counts, reps, _earliest_year = _index_events(events)
@@ -230,6 +246,8 @@ def replay_queue_coverage(
         min_valid_plays=min_valid_plays,
         cap=cap,
         resolve_mbid=resolve_mbid,
+        settled=settled,
+        failed_attempts=failed_attempts,
     )
     queued_cids = {canonical_track_id(track) for track in queue}
 
@@ -272,6 +290,8 @@ def measure_coverage_ceiling(
     cap: int = DEFAULT_REPLAY_QUEUE_CAP,
     resolve_mbid: Callable[[TrackRef], str | None] | None = None,
     target: float = COVERAGE_TARGET,
+    settled: Collection[str] = frozenset(),
+    failed_attempts: Mapping[str, int] = MappingProxyType({}),
 ) -> CoverageCeilingReport:
     events = list(events)
     configured = replay_queue_coverage(
@@ -280,6 +300,8 @@ def measure_coverage_ceiling(
         min_valid_plays=min_valid_plays,
         cap=cap,
         resolve_mbid=resolve_mbid,
+        settled=settled,
+        failed_attempts=failed_attempts,
     )
     # A cap this high can never bind -- the queue can never hold more
     # candidates than there are events, so this measures the ceiling with
@@ -290,6 +312,7 @@ def measure_coverage_ceiling(
         min_valid_plays=min_valid_plays,
         cap=len(events),
         resolve_mbid=resolve_mbid,
+        settled=settled,
     )
     ceiling_meets_target = ceiling.valid_play_coverage >= target
     return CoverageCeilingReport(

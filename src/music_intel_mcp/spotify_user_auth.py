@@ -36,6 +36,14 @@ PLAYBACK_SCOPES = (
     "user-read-playback-state",
 )
 
+USER_TOKEN_FILENAME = "spotify_user_token.json"
+"""The login on the owner's own account: library, playlists, and a replay that
+shares that account."""
+
+REPLAY_TOKEN_FILENAME = "spotify_replay_token.json"
+"""The login on an account used for replay alone (#361). Apart from the one
+above, so that replay never moves the playlists to another account."""
+
 _TOKEN_EXPIRY_MARGIN_S = 60
 
 
@@ -55,11 +63,13 @@ def build_authorize_url(
     code_challenge: str,
     state: str,
     scopes: tuple[str, ...] = PLAYLIST_SCOPES,
+    show_dialog: bool = False,
 ) -> str:
     """The URL to send the user to for the authorization-code+PKCE grant,
     scoped to ``scopes`` (default :data:`PLAYLIST_SCOPES`; the CLI passes
     ``PLAYLIST_SCOPES + PLAYBACK_SCOPES`` so one login covers both #127 and
-    #128)."""
+    #128). ``show_dialog`` makes Spotify ask even an account that already
+    agreed, and the page names the account that is signed in."""
     params = {
         "client_id": client_id,
         "response_type": "code",
@@ -69,6 +79,8 @@ def build_authorize_url(
         "state": state,
         "scope": " ".join(scopes),
     }
+    if show_dialog:
+        params["show_dialog"] = "true"
     return f"{SPOTIFY_AUTHORIZE_URL}?{urlencode(params)}"
 
 

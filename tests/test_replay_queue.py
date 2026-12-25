@@ -360,3 +360,50 @@ def test_ceiling_already_meets_target_recommends_nothing():
     assert report.ceiling_meets_target is True
     assert report.cap_should_be_lifted is False
     assert report.min_valid_plays_should_be_lifted is False
+
+
+# --------------------------------------------------------------------------- #
+# #341 -- what an earlier decode run journaled: a settled track is not queued and
+# not covered; a track that failed waits behind the ones tried less often.
+# --------------------------------------------------------------------------- #
+
+
+def test_a_settled_track_is_not_queued_even_when_it_resolves_to_an_mbid():
+    track = _track("Gone", youtube_id="gone")
+
+    queue = select_replay_queue(
+        _eligible_events(track, year=2020),
+        has_audio_analysis=lambda _key: False,
+        resolve_mbid=lambda _t: "m1",
+        settled={"youtube:gone"},
+    )
+
+    assert queue == []
+
+
+def test_a_settled_track_does_not_count_as_covered():
+    gone, kept = _track("Gone", youtube_id="gone"), _track("Kept", youtube_id="kept")
+    events = _eligible_events(gone, year=2020) + _eligible_events(kept, year=2020)
+
+    report = measure_coverage_ceiling(
+        events, has_audio_analysis=lambda _key: False, settled={"youtube:gone"}
+    )
+
+    assert report.ceiling_coverage == pytest.approx(0.5)
+    assert report.configured_coverage == pytest.approx(0.5)
+
+
+def test_the_cap_goes_to_the_tracks_tried_least_often():
+    tracks = [_track(f"T{i}", artist=f"A{i}", youtube_id=str(i)) for i in range(4)]
+    events = [e for t in tracks for e in _eligible_events(t, year=2020)]
+    failed = {"youtube:0": 2, "youtube:1": 1}
+
+    def ids(cap: int) -> list[str | None]:
+        queue = select_replay_queue(
+            events, has_audio_analysis=lambda _key: False, cap=cap, failed_attempts=failed
+        )
+        return [t.youtube_id for t in queue]
+
+    assert ids(4) == ["2", "3", "1", "0"]
+    assert ids(3) == ["2", "3", "1"]
+    assert ids(1) == ["2"]
