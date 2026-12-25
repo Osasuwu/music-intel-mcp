@@ -23,8 +23,9 @@ from __future__ import annotations
 
 import json
 import time
+from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, Protocol, runtime_checkable
 
@@ -58,6 +59,12 @@ class NowPlayingInfo:
     app_id: str
     process_id: int | None = None
     spotify_id: str | None = None
+
+
+def track_key(info: NowPlayingInfo) -> tuple[str, str, str]:
+    """Same track still playing: title, artist and source app, known before any
+    identity resolution."""
+    return (info.title, info.artist, info.app_id)
 
 
 @runtime_checkable
@@ -104,6 +111,7 @@ class SmtcNowPlayingSource:
         self._identity_resolver = identity_resolver
         self._replay_browser = replay_browser
         self._admission_memo: dict[tuple[str, str, str], bool | float] = {}
+        self._last: NowPlayingInfo | None = None
         self._drop_log_path = (
             Path(drop_log_path)
             if drop_log_path is not None
@@ -117,6 +125,16 @@ class SmtcNowPlayingSource:
             fh.write(json.dumps(payload) + "\n")
 
     def current(self) -> NowPlayingInfo | None:
+        for _ in range(_SESSION_READ_ATTEMPTS - 1):
+            try:
+                return self._current()
+            except OSError:
+                # The media session of an app that is changing tracks can
+                # refuse a call for a moment.
+                time.sleep(_SESSION_READ_RETRY_S)
+        return self._current()
+
+    def _current(self) -> NowPlayingInfo | None:
         from winsdk.windows.media.control import (
             GlobalSystemMediaTransportControlsSessionManager as SessionManager,
         )
@@ -134,7 +152,6 @@ class SmtcNowPlayingSource:
                 title=props.title or "",
                 artist=props.artist or "",
                 app_id=app_id,
-                process_id=_process_id_for_app(app_id),
             )
             is_playing = (
                 playback_info is not None
@@ -142,13 +159,29 @@ class SmtcNowPlayingSource:
             )
             candidates.append(_SmtcCandidate(info=info, is_playing=is_playing))
 
-        return _select_now_playing(
+        info = _select_now_playing(
             candidates,
             resolver=self._identity_resolver,
             admission_memo=self._admission_memo,
             on_drop=self._log_drop,
             replay_browser=self._replay_browser(),
         )
+        # A capture asks every second whether its track still plays (#368), and
+        # finding a process means walking all of them: once per track.
+        known = self._last
+        if (
+            info is None
+            or known is None
+            or known.process_id is None
+            or track_key(known) != track_key(info)
+        ):
+            known = info and replace(info, process_id=_process_id_for_app(info.app_id))
+        self._last = known
+        return known
+
+
+_SESSION_READ_ATTEMPTS = 3
+_SESSION_READ_RETRY_S = 0.1
 
 
 def _await(async_op):
@@ -202,11 +235,6 @@ RUNG_ERROR_RETRY_S = 300.0
 each time against a throttled or failing API."""
 
 
-def _admission_memo_key(candidate: _SmtcCandidate) -> tuple[str, str, str]:
-    """Mirrors ``continuous_capture.py``'s ``_track_key`` shape."""
-    return (candidate.info.title, candidate.info.artist, candidate.info.app_id)
-
-
 def _is_resolvable(
     candidate: _SmtcCandidate,
     resolver: LiveIdentityResolver,
@@ -236,7 +264,7 @@ def _is_resolvable(
     again (:data:`RUNG_ERROR_RETRY_S` from now). Until then the tab stays
     rejected without a resolver call, and the caller, seeing the key,
     reports the drop only once."""
-    key = _admission_memo_key(candidate)
+    key = track_key(candidate.info)
     cached = admission_memo.get(key)
     if isinstance(cached, bool):
         return cached
@@ -288,12 +316,17 @@ def _select_now_playing(
 
     ``replay_browser`` is the app stem of the browser a replay plays in
     (#361). Its sessions are left out before the gate, with no drop recorded.
+
+    An app with two sessions playing at once (a browser tab and an installed
+    web app) is left out too: capture is per process tree, so it would record
+    both under one name (#368).
     """
     if admission_memo is None:
         admission_memo = {}
+    playing_per_app = Counter(_app_stem(c.info.app_id) for c in candidates if c.is_playing)
     allowlisted = []
     for candidate in candidates:
-        if not candidate.is_playing:
+        if not candidate.is_playing or playing_per_app[_app_stem(candidate.info.app_id)] > 1:
             continue
         if _app_stem(candidate.info.app_id) == replay_browser:
             continue
@@ -303,7 +336,7 @@ def _select_now_playing(
         if app_class == "other":
             continue
         if app_class == "browser":
-            was_cached = _admission_memo_key(candidate) in admission_memo
+            was_cached = track_key(candidate.info) in admission_memo
             if not _is_resolvable(candidate, resolver, admission_memo, clock):
                 if on_drop is not None and not was_cached:
                     on_drop(candidate.info)

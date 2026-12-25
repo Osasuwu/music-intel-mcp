@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -30,7 +31,7 @@ from typing import Literal
 
 import numpy as np
 
-from .capture import LoopbackSource, RingBufferSink
+from .capture import AudioFrame, LoopbackSource
 from .chromaprint_fpcalc import compute_fingerprint, compute_raw_fingerprint
 from .inference import (
     EMBEDDING_SPACE_VERSION,
@@ -39,9 +40,14 @@ from .inference import (
     InferenceResult,
     run_inference,
 )
-from .live_identity import LiveIdentityResolver, LiveResolvedIdentity, ProvenanceSidecar
+from .live_identity import (
+    LiveIdentityResolver,
+    LiveResolvedIdentity,
+    ProvenanceSidecar,
+    normalize_track_name,
+)
 from .models import TrackRef
-from .nowplaying import NowPlayingSource
+from .nowplaying import NowPlayingInfo, NowPlayingSource, track_key
 from .replay_capture import (
     RMS_SILENCE_THRESHOLD,
     ReplayJournalEntry,
@@ -50,6 +56,7 @@ from .replay_capture import (
 )
 from .shared_store import canonical_track_id
 from .store import CaptureWindow, UserStore, load_aliases
+from .track_sound import NoSound, TrackLost, track_sound
 
 FingerprintFn = Callable[[np.ndarray, int], tuple[str, float]]
 RawFingerprintFn = Callable[[np.ndarray, int], tuple[list[int], float]]
@@ -59,7 +66,15 @@ ANALYSED = "analysed"
 """The journal reasons of an accepted capture: skipped because its track has an
 analysis, or analysed by this capture."""
 
-LiveCaptureOutcome = Literal["ok", "skipped", "silent", "short", "unavailable", "decode_failed"]
+LiveCaptureOutcome = Literal[
+    "ok", "skipped", "silent", "short", "interrupted", "unavailable", "decode_failed"
+]
+DISCARDED_OUTCOMES = frozenset({"silent", "short", "interrupted"})
+"""A capture that stored nothing."""
+
+HEAD_S = 12.0
+"""Dropped at the start of a capture (#368): Spotify can fade one track into the
+next for up to 12 s, and the title does not say when the old one is gone."""
 
 # #170 AC6: tier for an alias emitted when the participant's own youtube-
 # history index recognizes a capture that a *score-gated* rung (acoustid/
@@ -123,9 +138,11 @@ def _append_youtube_near_miss(
 
 class LiveCaptureJournalEntry(ReplayJournalEntry):
     """One line of ``live_capture_journal.jsonl`` (#326 decision 5): every
-    capture pass that reached the resolver, accepted or discarded, with the
-    raw media-session strings and the rung that keyed it, so a later link
-    step or a debugger can see why a record carries the key it does.
+    capture pass, accepted or discarded, with the raw media-session strings
+    and the rung that keyed it, so a later link step or a debugger can see why
+    a record carries the key it does. A capture that ended before its window
+    was full (``interrupted``, ``short``) is not identified: its key is the
+    ``name:`` one and its level ``name`` (#368).
     ``rung_errors`` holds ``"<rung>: <ExceptionType>"`` only, never the
     message (an AcoustID error URL carries the API key).
     ``fingerprint_error`` is set when ``fpcalc`` failed: the AcoustID rung was
@@ -178,6 +195,41 @@ class LiveCaptureResult:
     outcome: LiveCaptureOutcome = "ok"
 
 
+def _why_lost(source: NowPlayingSource, track: NowPlayingInfo) -> str | None:
+    """Why ``track`` is no longer the one playing, or ``None`` while it is. A
+    media session that cannot be read proves nothing, so the track is lost."""
+    try:
+        now = source.current()
+    except Exception as exc:  # noqa: BLE001 -- journaled as the reason
+        return f"now-playing unreadable: {type(exc).__name__}"
+    if now is None:
+        return "playback stopped"
+    return None if track_key(now) == track_key(track) else "another track plays"
+
+
+def _record_window(
+    capture: LoopbackSource, lost: Callable[[], str | None], *, window_s: float, head_s: float
+) -> AudioFrame:
+    """``window_s`` of one track's sound without a break in it. Raises
+    :class:`~music_intel_mcp.track_sound.TrackLost` when the track is over
+    first."""
+    pieces: list[np.ndarray] = []
+    head: int | None = None  # samples still to drop
+    with closing(track_sound(capture, lost)) as sound:
+        for frame in sound:
+            if frame is None:
+                pieces.clear()
+                continue
+            if head is None:
+                head = round(head_s * frame.sample_rate)
+            pieces.append(frame.samples[head:])
+            head -= min(head, len(frame.samples))
+            window = round(window_s * frame.sample_rate)
+            if sum(map(len, pieces)) >= window:
+                break
+    return AudioFrame(np.concatenate(pieces)[:window], frame.sample_rate)
+
+
 def run_live_capture_spike(
     *,
     duration_s: float,
@@ -192,36 +244,61 @@ def run_live_capture_spike(
     journal_path: Path | None = None,
     rms_threshold: float = RMS_SILENCE_THRESHOLD,
     now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    now_playing: NowPlayingInfo | None = None,
+    head_s: float = HEAD_S,
 ) -> LiveCaptureResult | None:
     """Run one capture pass. ``None`` when nothing is currently playing (AC4 —
     there is no track to capture or identify against).
+
+    ``now_playing`` is the track ``capture`` was opened for, when the caller
+    has read it already. ``now_playing_source`` is asked throughout the capture
+    whether that track still plays (#368): the pass ends ``interrupted``, with
+    nothing stored, when it does not.
 
     Fingerprinting failure (``fpcalc`` missing, subprocess error, ...) is not
     fatal — the AcoustID rung is simply skipped and the waterfall falls
     through to the string chain, per this project's fragmentation-over-
     false-merge bias (AC3). The error goes on the pass's journal entry as
     ``fingerprint_error``, as in replay."""
-    now_playing = now_playing_source.current()
+    if now_playing is None:
+        now_playing = now_playing_source.current()
     if now_playing is None:
         return None
 
-    capture.start()
     try:
-        frame = capture.read(duration_s)
-    finally:
-        capture.stop()
-
-    sink = RingBufferSink(
-        max_seconds=duration_s, sample_rate=frame.sample_rate, channels=frame.samples.shape[1]
-    )
-    sink.write(frame)
-    pcm = sink.read_all()
+        recorded = _record_window(
+            capture,
+            lambda: _why_lost(now_playing_source, now_playing),
+            window_s=duration_s,
+            head_s=head_s,
+        )
+    except TrackLost as exc:
+        outcome: LiveCaptureOutcome = "short" if isinstance(exc, NoSound) else "interrupted"
+        name_key = normalize_track_name(now_playing.title, now_playing.artist)
+        identity = LiveResolvedIdentity(
+            name=now_playing.title, artist=now_playing.artist, level="name", name_key=name_key
+        )
+        _journal_live_capture(
+            journal_path,
+            track_id=f"name:{name_key}",
+            outcome=outcome,
+            reason=str(exc),
+            raw_title=now_playing.title,
+            raw_artist=now_playing.artist,
+            identity=identity,
+            fingerprint_error=None,
+            now=now,
+        )
+        return LiveCaptureResult(
+            identity=identity, inference=None, analysis_path=None, outcome=outcome
+        )
+    pcm, sample_rate = recorded.samples, recorded.sample_rate
 
     fingerprint: str | None = None
     fingerprint_error: str | None = None
-    fp_duration_s = sink.duration_s
+    fp_duration_s = len(pcm) / sample_rate
     try:
-        fingerprint, fp_duration_s = fingerprint_fn(pcm, sink.sample_rate)
+        fingerprint, fp_duration_s = fingerprint_fn(pcm, sample_rate)
     except Exception as exc:  # noqa: BLE001 -- journaled as fingerprint_error
         fingerprint_error = f"{type(exc).__name__}: {exc}"
 
@@ -257,33 +334,17 @@ def run_live_capture_spike(
         )
         track_id = canonical_track_id(track_ref)
 
-    # #179: same RMS/short gate #166 defines for replay, applied to the organic
-    # path — a capture below the RMS threshold or shorter than the requested
-    # window must not embed and must not write an audio-analysis file (silent,
-    # ad, or spoken-intro captures mean-pool to near-identical vectors and are
-    # never replaced under first-write-wins). Checked here, before both the
+    # #179: same RMS gate #166 defines for replay, applied to the organic
+    # path — a capture below the RMS threshold must not embed and must not
+    # write an audio-analysis file (silent, ad, or spoken-intro captures
+    # mean-pool to near-identical vectors and are never replaced under
+    # first-write-wins). Checked here, before both the
     # expensive inference/store-write steps below AND the #170 AC6 alias
     # write further down -- an unreliable capture must not mint a permanent
     # alias any more than it may mint a permanent embedding (code review on
     # PR #196: the AC6 block originally sat above this gate and could alias a
-    # short/silent capture's score-gated match before the gate had a chance
+    # silent capture's score-gated match before the gate had a chance
     # to discard it).
-    if sink.duration_s + 1e-9 < duration_s:
-        reason = f"captured {sink.duration_s:.2f}s < window {duration_s:.2f}s"
-        _journal_live_capture(
-            journal_path,
-            track_id=track_id,
-            outcome="short",
-            reason=reason,
-            raw_title=now_playing.title,
-            raw_artist=now_playing.artist,
-            identity=identity,
-            fingerprint_error=fingerprint_error,
-            now=now,
-        )
-        return LiveCaptureResult(
-            identity=identity, inference=None, analysis_path=None, outcome="short"
-        )
     if _rms(pcm) < rms_threshold:
         reason = f"rms below threshold {rms_threshold}"
         _journal_live_capture(
@@ -312,7 +373,7 @@ def run_live_capture_spike(
     # 4c0041b5-cb93-4106-a92a-fcc03fb8ba41). The youtube rung itself winning,
     # or nothing resolving past the name key, needs no action here -- there
     # is no separate winner key to relate the history match to. Runs only
-    # after the RMS/short gate above has confirmed this capture is reliable.
+    # after the RMS gate above has confirmed this capture is reliable.
     # #326: an own-history winner is aliased too. It is the same evidence the
     # youtube rung itself keys a record on (an exact title/artist match in the
     # participant's own history), and since it wins before the youtube rung,
@@ -385,7 +446,7 @@ def run_live_capture_spike(
         )
 
     inference = run_inference(
-        pcm, sample_rate=sink.sample_rate, embedding_model=embedding_model, classifier=classifier
+        pcm, sample_rate=sample_rate, embedding_model=embedding_model, classifier=classifier
     )
 
     # #140 AC1: a second, separate fpcalc call against the same captured PCM
@@ -393,7 +454,7 @@ def run_live_capture_spike(
     # comparison only, never an identity lookup, so failure here is exactly
     # as non-fatal as the compressed-fingerprint call above.
     try:
-        raw_fingerprint, raw_fp_duration_s = raw_fingerprint_fn(pcm, sink.sample_rate)
+        raw_fingerprint, raw_fp_duration_s = raw_fingerprint_fn(pcm, sample_rate)
         store.write_fingerprint(
             track_id=track_id, fingerprint=raw_fingerprint, duration_s=raw_fp_duration_s
         )

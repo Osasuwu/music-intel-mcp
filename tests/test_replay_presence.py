@@ -7,7 +7,6 @@ import os
 import subprocess
 import sys
 import threading
-import types
 from pathlib import Path
 
 import pytest
@@ -17,25 +16,7 @@ from music_intel_mcp.live_identity import LiveIdentityResolver, SpotifyHistoryIn
 from music_intel_mcp.models import ListenEvent, TrackRef
 from music_intel_mcp.replay_presence import announce_replay, running_replay_browser
 from music_intel_mcp.store import UserStore
-
-
-def _done(value):
-    async def op():
-        return value
-
-    return op()
-
-
-class _Session:
-    def __init__(self, app_id: str, title: str, artist: str) -> None:
-        self.source_app_user_model_id = app_id
-        self._props = types.SimpleNamespace(title=title, artist=artist)
-
-    def try_get_media_properties_async(self):
-        return _done(self._props)
-
-    def get_playback_info(self):
-        return types.SimpleNamespace(playback_status="playing")
+from tests._fake_smtc import FakeSession, install
 
 
 @pytest.fixture
@@ -43,20 +24,10 @@ def both_playing(monkeypatch):
     """SMTC lists the replay's Chrome tab first, then the listener's Edge tab;
     both tracks are in the listener's history, so both would be admitted."""
     sessions = [
-        _Session("Chrome", "Replayed Song", "Old Artist"),
-        _Session("MSEdge", "Heard Song", "New Artist"),
+        FakeSession("Chrome", "Replayed Song", "Old Artist"),
+        FakeSession("MSEdge", "Heard Song", "New Artist"),
     ]
-    manager = types.SimpleNamespace(get_sessions=lambda: sessions)
-    control = types.ModuleType("winsdk.windows.media.control")
-    control.GlobalSystemMediaTransportControlsSessionManager = types.SimpleNamespace(
-        request_async=lambda: _done(manager)
-    )
-    control.GlobalSystemMediaTransportControlsSessionPlaybackStatus = types.SimpleNamespace(
-        PLAYING="playing"
-    )
-    for name in ("winsdk", "winsdk.windows", "winsdk.windows.media"):
-        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    monkeypatch.setitem(sys.modules, "winsdk.windows.media.control", control)
+    install(monkeypatch, sessions)
     monkeypatch.setattr(nowplaying, "_process_id_for_app", lambda app_id: 1)
     return LiveIdentityResolver(
         history_index=SpotifyHistoryIndex.from_events(
