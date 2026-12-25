@@ -515,6 +515,28 @@ def com_thread_scope():  # pragma: no cover - Windows only
         ctypes.windll.ole32.CoUninitialize()
 
 
+def _import_core_audio() -> None:  # pragma: no cover - Windows only
+    """Import pycaw/comtypes before any guard worker reads through them (#354).
+
+    ``comtypes`` initialises COM, single-threaded, on the thread that first
+    imports it. A guard worker is already multithreaded (:func:`com_thread_scope`),
+    so a first import there raised and every audibility poll failed. The import
+    runs on a thread of its own: the caller's thread keeps whatever COM mode it
+    has, and the import does not count against :data:`GUARD_READ_TIMEOUT_S`. An
+    import that fails is left for the reads, which fail the check and journal why."""
+
+    def load() -> None:
+        try:
+            import pycaw.api.audiopolicy
+            import pycaw.pycaw  # noqa: F401
+        except Exception:  # noqa: BLE001 -- the guard read reports it
+            logger.warning("Core Audio import failed", exc_info=True)
+
+    thread = threading.Thread(target=load, name="core-audio-import", daemon=True)
+    thread.start()
+    thread.join()
+
+
 def _exe_stem(pid: int) -> str:  # pragma: no cover - Windows only
     import psutil
 
@@ -634,6 +656,7 @@ def build_replay_guards(
     ``quiet_resume_s`` is how long the organic sessions must stay quiet before
     the SMTC yield lets the replay resume (#325). Every Windows read is
     bounded (#311), each on its own COM-initialised worker thread."""
+    _import_core_audio()
     stem = _app_stem(browser_app_id)
 
     def bounded(read, name: str) -> BoundedReader:
