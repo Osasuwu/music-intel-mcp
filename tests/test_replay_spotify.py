@@ -68,7 +68,9 @@ class _Client:
     ``live`` is what the replay device does: a play makes it play that track,
     a pause addressed to it (or unaddressed) stops it. ``other`` set by the
     test is the owner playing on another device, which the account then
-    reports instead; ``state_error`` makes the state read fail. Every call is
+    reports instead; ``state_error`` makes the state read fail. ``twins`` maps
+    a requested uri to the market twin Spotify plays for it: the state then
+    names the twin alone, as the live player does (#353). Every call is
     recorded in order; a pause that reaches the owner's playback, and a play
     sent while the owner plays, are recorded in ``violations``."""
 
@@ -81,6 +83,8 @@ class _Client:
         self.live = QUIET
         self.other: PlaybackState | None = None
         self.state_error: Exception | None = None
+        self.twins: dict[str, str] = {}
+        self.twin_error: Exception | None = None
         self.violations: list[tuple] = []
 
     def playback_state(self) -> PlaybackState:
@@ -89,6 +93,12 @@ class _Client:
             raise self.state_error
         return self.other if self.other is not None else self.live
 
+    def market_twin_uri(self, track_id: str) -> str | None:
+        self.calls.append(("twin?", track_id))
+        if self.twin_error is not None:
+            raise self.twin_error
+        return self.twins.get(spotify_track_uri(track_id))
+
     def play(self, track_id: str) -> None:
         self.calls.append(("play", track_id))
         if self.other is not None:
@@ -96,10 +106,11 @@ class _Client:
         status = self.reject.get(track_id)
         if status is not None:
             raise SpotifyPlayRejected(status)
+        uri = spotify_track_uri(track_id)
         self.live = PlaybackState(
             is_playing=True,
             device_id=self.device_id,
-            track_uris=frozenset({spotify_track_uri(track_id)}),
+            track_uris=frozenset({self.twins.get(uri, uri)}),
         )
 
     def pause(self, *, device_id: str | None = None) -> None:
@@ -219,9 +230,11 @@ def _journal(store: UserStore) -> list[dict]:
 
 
 def test_driver_plays_the_spotify_uri_once_the_account_reads_quiet():
+    # The account check is the last call before the play: a slow twin lookup in
+    # between would leave time for the owner to start listening (#353).
     client = _Client()
     _driver(client).play(_t("abc"))
-    assert client.calls == [("state?",), ("play", "spotify:abc")]
+    assert client.calls == [("twin?", "spotify:abc"), ("state?",), ("play", "spotify:abc")]
 
 
 def test_driver_does_not_play_while_the_owner_plays_on_another_device():
@@ -244,6 +257,15 @@ def test_the_replay_device_still_on_its_last_track_is_not_the_owner():
     # A lagging or failed pause of the last track leaves the replay device
     # playing it: replay's own playback, not someone using the account.
     client = _Client()
+    driver = _driver(client)
+    driver.play(_t("abc"))
+    driver.play(_t("def"))
+    assert client.plays() == ["spotify:abc", "spotify:def"]
+
+
+def test_the_replay_device_still_on_its_last_tracks_twin_is_not_the_owner():
+    client = _Client()
+    client.twins = {"spotify:track:abc": "spotify:track:twin"}
     driver = _driver(client)
     driver.play(_t("abc"))
     driver.play(_t("def"))
@@ -341,6 +363,15 @@ def test_confirm_passes_a_relinked_copy_of_the_queued_track():
         client.live, track_uris=frozenset({"spotify:track:relinked", "spotify:track:abc"})
     )
     assert driver.confirm_playback(_t("abc")) is None
+
+
+def test_the_twin_of_the_last_track_is_a_takeover_during_the_next_one():
+    client = _Client()
+    client.twins = {"spotify:track:abc": "spotify:track:twin"}
+    driver = _played(client)
+    driver.play(_t("def"))
+    client.live = replace(client.live, track_uris=frozenset({"spotify:track:twin"}))
+    assert driver.confirm_playback(_t("def")) == "takeover"
 
 
 def test_confirm_fails_when_the_replay_device_was_paused():
@@ -612,6 +643,36 @@ def test_the_owner_listening_mid_capture_pauses_the_run_until_the_account_is_qui
     assert client.violations == []
     assert owner.cleared_at == 10.0
     assert play_times[1] >= owner.cleared_at + QUIET_RESUME_S
+
+
+def test_a_track_spotify_plays_as_its_market_twin_is_kept(tmp_path):
+    # #353: the player's state names the twin alone, with no linked_from. The
+    # first live run read each such track as a takeover, twice, and lost it.
+    store = UserStore(root=tmp_path)
+    client = _Client()
+    client.twins = {"spotify:track:abc": "spotify:track:twin"}
+
+    results, _ = _run(store, [_t("abc"), _t("def")], client=client)
+
+    assert [(r.track_id, r.outcome, r.reason) for r in results] == [
+        ("spotify:abc", "ok", None),
+        ("spotify:def", "ok", None),
+    ]
+    assert store.has_audio_analysis("spotify:abc")
+
+
+def test_a_failed_twin_lookup_still_plays_and_accepts_only_the_requested_track(tmp_path):
+    store = UserStore(root=tmp_path)
+    client = _Client()
+    client.twin_error = ConnectionError("tracks endpoint down")
+    client.twins = {"spotify:track:def": "spotify:track:twin"}
+
+    results, _ = _run(store, [_t("abc"), _t("def")], client=client)
+
+    assert [(r.track_id, r.outcome, r.reason) for r in results][:2] == [
+        ("spotify:abc", "ok", None),
+        ("spotify:def", "yielded", "takeover"),
+    ]
 
 
 def test_a_capture_whose_web_player_was_paused_is_discarded_and_the_run_waits(tmp_path):
