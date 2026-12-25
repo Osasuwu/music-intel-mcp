@@ -80,6 +80,12 @@ dev = [
   # psutil lived only in the live-capture/onnx-bench extras, so CI's dev install
   # failed on the import. Cross-platform and small.
   "psutil>=5.9",
+  # A real Postgres for the shared embedding base's schema (#265): its rules are
+  # SQL, so a Python double of them would test the double. The server comes
+  # inside the wheel, nothing has to be installed or started beside pytest.
+  # There is no wheel past Python 3.12: those tests are skipped there, CI runs them.
+  "pgserver>=0.1.4; python_version < '3.13'",
+  "psycopg[binary]>=3.2",
 ]
 # Production shared-metadata store. Network-only (SupabaseSharedStore); CI uses
 # the in-memory store, so this stays out of the default/dev install.

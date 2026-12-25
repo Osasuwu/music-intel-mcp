@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from ._shared_base_server import shared_base, shared_base_pg  # noqa: F401 -- fixtures
+
 FIXTURES = Path(__file__).parent / "fixtures"
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
