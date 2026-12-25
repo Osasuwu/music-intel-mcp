@@ -194,6 +194,20 @@ def test_playing_on_another_device_gives_no_sound_and_no_record(listen):
     assert outcomes == ["no sound"]
 
 
+@pytest.mark.parametrize(("lost_at", "recorded"), [(60, []), (150, ["Song"])])
+def test_lost_sound_ends_the_recording_and_is_not_spliced_over(listen, lost_at, recorded):
+    """The loopback helper died, or the app moved to another device."""
+
+    class Faulty(Player):
+        def read(self, duration_s):
+            frame = super().read(duration_s)
+            lost = lost_at < self.now - BEFORE[1] < lost_at + 10
+            return AudioFrame(frame.samples[:0], RATE) if lost else frame
+
+    store, _ = listen(Faulty(BEFORE, (track("Song"), 400, 0.2)))
+    assert list(records(store)) == recorded
+
+
 def test_a_track_is_recorded_once(listen):
     player = Player(BEFORE, (track("Song"), 200, 0.2), BEFORE, (track("Song"), 200, 0.5))
     store, outcomes = listen(player)
