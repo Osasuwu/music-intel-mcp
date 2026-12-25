@@ -35,7 +35,11 @@ from music_intel_mcp.replay_capture import (
 )
 from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import AudioAnalysisRecord, CaptureWindow, UserStore, WindowGroup
-from music_intel_mcp.stream_decode import run_stream_decode_capture, stream_decode_journal_path
+from music_intel_mcp.stream_decode import (
+    DecodedStream,
+    run_stream_decode_capture,
+    stream_decode_journal_path,
+)
 from music_intel_mcp.timbre import TimbreSource, select_timbre_records
 from music_intel_mcp.window_fields import backfill_window_fields
 
@@ -73,8 +77,9 @@ class _Driver:
 
 
 class _ToneDecode:
-    def decode(self, youtube_id: str) -> AudioFrame:
-        return _tone(1600)
+    def decode(self, youtube_id: str) -> DecodedStream:
+        tone = _tone(1600)
+        return DecodedStream(samples=tone.samples, sample_rate=tone.sample_rate)
 
 
 def _models():

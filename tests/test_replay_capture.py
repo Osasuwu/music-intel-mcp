@@ -19,6 +19,9 @@ from music_intel_mcp.inference import ClassifierResult, InMemoryClassifier, InMe
 from music_intel_mcp.live_identity import LiveIdentityResolver
 from music_intel_mcp.models import TrackRef
 from music_intel_mcp.replay_capture import (
+    ReplayJournalEntry,
+    append_replay_journal_entry,
+    journal_handled_track_ids,
     process_replay_queue,
     replay_ledger_path,
     run_replay_capture,
@@ -567,6 +570,18 @@ def test_summarize_replay_journal_counts_per_outcome(tmp_path) -> None:
 
     counts = summarize_replay_journal(journal_path)
     assert counts == {"silent": 2, "ok": 1}
+
+
+def test_a_cut_journal_line_is_skipped_and_the_next_entry_is_kept(tmp_path) -> None:
+    """A killed run leaves half a line without a newline; the next run appends."""
+    path = tmp_path / "journal.jsonl"
+    path.write_text('{"track_id": "a", "outcome": "ok"}\n{"track_id": "b", "outc', encoding="utf-8")
+    append_replay_journal_entry(
+        path, ReplayJournalEntry(track_id="c", outcome="ok", started_at="s", ended_at="e")
+    )
+
+    assert summarize_replay_journal(path) == {"ok": 2}
+    assert journal_handled_track_ids(path) == {"a", "c"}
 
 
 def test_summarize_replay_journal_empty_when_no_journal_file(tmp_path) -> None:

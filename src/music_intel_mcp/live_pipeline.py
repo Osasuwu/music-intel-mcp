@@ -59,7 +59,7 @@ ANALYSED = "analysed"
 """The journal reasons of an accepted capture: skipped because its track has an
 analysis, or analysed by this capture."""
 
-LiveCaptureOutcome = Literal["ok", "skipped", "silent", "short", "unavailable"]
+LiveCaptureOutcome = Literal["ok", "skipped", "silent", "short", "unavailable", "decode_failed"]
 
 # #170 AC6: tier for an alias emitted when the participant's own youtube-
 # history index recognizes a capture that a *score-gated* rung (acoustid/
