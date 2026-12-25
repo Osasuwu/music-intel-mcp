@@ -21,10 +21,10 @@ import time.
 from __future__ import annotations
 
 import importlib.util
-import json
 import re
 import shutil
 import subprocess
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -48,6 +48,7 @@ from .replay_capture import (
     ReplayJournalEntry,
     _rms,
     append_replay_journal_entry,
+    read_journal_lines,
 )
 from .shared_store import canonical_track_id
 from .store import CaptureWindow, UserStore
@@ -451,9 +452,9 @@ def process_stream_decode_queue(
     :func:`run_stream_decode_capture`, one call per track. No requeue logic
     here -- unlike ``replay_capture.process_replay_queue``'s silent/short
     requeue for the loopback path (decision ``20c86c53``: does not apply to
-    stream decode). Whether a *future* queue offers a track again is decided by
-    :func:`journaled_final_track_ids` composed into ``has_audio_analysis``, so
-    a track that keeps failing costs one attempt per run. A track with no
+    stream decode). A *future* queue leaves out the tracks
+    :func:`journaled_final_track_ids` names and offers the failed ones last
+    (:func:`journaled_failed_attempts`), one attempt per run. A track with no
     ``youtube_id`` was never a decode candidate and is skipped without a
     journal entry."""
     results: list[StreamDecodeCaptureResult] = []
@@ -476,23 +477,38 @@ def process_stream_decode_queue(
     return results
 
 
+def journaled_outcome(entry: dict) -> str:
+    """The outcome of one decode journal line. A temporary failure written as
+    ``"unavailable"`` before #341 reads as ``"decode_failed"``."""
+    if entry["outcome"] == "unavailable" and not is_video_gone(entry.get("reason")):
+        return "decode_failed"
+    return entry["outcome"]
+
+
+def summarize_stream_decode_journal(journal_path: Path) -> dict[str, int]:
+    """Per-outcome counts of the decode journal (:func:`journaled_outcome`)."""
+    return dict(Counter(journaled_outcome(e) for e in read_journal_lines(journal_path)))
+
+
 def journaled_final_track_ids(journal_path: Path) -> set[str]:
     """The ``track_id``s an earlier run settled, not to be offered again (#170
-    AC2): those with a ``"silent"`` line, or an ``"unavailable"`` line whose
-    reason says the video is gone (:func:`is_video_gone`, so a temporary failure
-    journaled as ``"unavailable"`` before #341 is offered again).
-    ``"decode_failed"`` and ``"short"`` are never final. A pure read of the
-    JSONL journal, composed into the ``has_audio_analysis`` predicate passed to
-    ``select_replay_queue``/``replay_queue_coverage``."""
-    if not journal_path.exists():
-        return set()
-    ids: set[str] = set()
-    for line in journal_path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        entry = json.loads(line)
-        gone = entry["outcome"] == "unavailable" and is_video_gone(entry.get("reason"))
-        if gone or entry["outcome"] == "silent":
-            ids.add(entry["track_id"])
-    return ids
+    AC2): the video is gone, or its audio is silent. They go to the queue
+    selector as ``settled``."""
+    return {
+        e["track_id"]
+        for e in read_journal_lines(journal_path)
+        if journaled_outcome(e) in ("unavailable", "silent")
+    }
+
+
+def journaled_failed_attempts(journal_path: Path) -> dict[str, int]:
+    """How often each track failed in a way a later run tries again. The queue
+    selector offers the tracks with fewer failures first, so one that always
+    fails never takes a place under the cap from a track not tried yet."""
+    return dict(
+        Counter(
+            e["track_id"]
+            for e in read_journal_lines(journal_path)
+            if journaled_outcome(e) in ("decode_failed", "short")
+        )
+    )

@@ -315,6 +315,52 @@ def test_a_track_whose_stream_failed_is_decoded_by_the_next_run(tmp_path, monkey
     assert UserStore(root=root, pool_root=pool).has_audio_analysis(key)
 
 
+def test_a_run_reads_past_a_cut_journal_line_and_leaves_a_settled_track(
+    tmp_path, monkeypatch, capsys
+):
+    """A run killed while writing leaves half a line, cut inside a character here."""
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    source = _fake_capture_leg(monkeypatch)
+    key = canonical_track_id(_TRACK)
+    cut = '{"track_id": "youtube:x", "outcome": "decode_failed", "reason": "you\u2019'
+    (root / "stream_decode_journal.jsonl").write_bytes(
+        f'{{"track_id": "{key}", "outcome": "silent"}}\n{cut}'.encode()[:-1]
+    )
+
+    assert _capture(root, pool) == 0
+
+    assert source.decoded_youtube_ids == []
+    assert "coverage ceiling: 0.0%" in capsys.readouterr().out
+
+
+def test_a_run_offers_an_untried_track_before_one_that_failed(tmp_path, monkeypatch):
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    other = TrackRef(name="Track Two", artist="Artist B", youtube_id="yt2")
+    UserStore(root=root).append_events(
+        [
+            ListenEvent(
+                track=other,
+                played_at=datetime(2026, 2, day, tzinfo=UTC),
+                source="youtube_music",
+                context=PlayContext(ms_played=180_000),
+            )
+            for day in range(1, MIN_VALID_PLAYS + 1)
+        ]
+    )
+    source = _fake_capture_leg(monkeypatch)
+    (root / "stream_decode_journal.jsonl").write_text(
+        f'{{"track_id": "{canonical_track_id(_TRACK)}", "outcome": "decode_failed"}}\n',
+        encoding="utf-8",
+    )
+
+    args = ["replay-capture-youtube", "--data-dir", str(root), "--pool-dir", str(pool)]
+    assert cli.main([*args, "--cap", "1"]) == 0
+
+    assert source.decoded_youtube_ids == ["yt2"]
+
+
 def test_a_second_participant_does_not_re_decode_a_pooled_track(tmp_path, monkeypatch):
     pool = tmp_path / "pool"
     first = tmp_path / "data" / "participants" / "p1"

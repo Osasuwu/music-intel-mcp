@@ -595,10 +595,12 @@ def test_report_redacts_stream_urls_in_rejection_reasons(tmp_path):
     entry = {"track_id": "spotify:aaa", "outcome": "unavailable", "reason": reason}
     path.write_text(json.dumps(entry) + "\n", encoding="utf-8")
 
-    text = format_offline_report(offline_report(store))
+    report = offline_report(store)
+    text = format_offline_report(report)
 
+    assert report.outcomes == {"decode_failed": 1}  # an old line, read by its reason (#341)
     assert (
-        "spotify:aaa -- unavailable -- ytA: ffmpeg decode failed: Command '['ffmpeg', '-i', "
+        "spotify:aaa -- decode_failed -- ytA: ffmpeg decode failed: Command '['ffmpeg', '-i', "
         "'<url> '-']' returned non-zero exit status 1." in text
     )
     assert "1.2.3.4" not in text

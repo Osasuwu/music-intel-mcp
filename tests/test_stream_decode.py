@@ -31,6 +31,7 @@ from music_intel_mcp.stream_decode import (
     VideoUnavailableError,
     YtDlpNotInstalledError,
     YtDlpStreamDecodeSource,
+    journaled_failed_attempts,
     journaled_final_track_ids,
     missing_stream_decode_tools,
     process_stream_decode_queue,
@@ -389,7 +390,7 @@ def test_run_stream_decode_capture_skips_already_analyzed_track_without_decoding
 # offered again as a replay-queue candidate on a later run.
 
 
-def test_journaled_final_track_ids_reads_only_unavailable_outcomes(tmp_path):
+def test_a_decoded_track_is_not_journaled_final_and_a_gone_one_is(tmp_path):
     journal_path = tmp_path / "journal.jsonl"
     store = UserStore(root=tmp_path)
     run_stream_decode_capture(
@@ -509,6 +510,26 @@ def test_old_journal_lines_are_classified_by_their_reason(tmp_path):
     gone = {f"youtube:{i}" for i, r in enumerate(reasons) if r in _GONE_REASONS}
     assert len(gone) == 9
     assert journaled_final_track_ids(path) == gone
+
+
+def test_failed_attempts_count_the_lines_a_later_run_offers_again(tmp_path):
+    """Old ``unavailable`` lines of a temporary failure count too."""
+    path = tmp_path / "journal.jsonl"
+    lines = [
+        ("youtube:a", "decode_failed", "x"),
+        ("youtube:a", "unavailable", _FFMPEG_403),
+        ("youtube:b", "short", "x"),
+        ("youtube:c", "unavailable", _GONE_REASONS[0]),
+        ("youtube:d", "silent", None),
+        ("youtube:e", "ok", None),
+        ("youtube:f", "skipped", None),
+    ]
+    path.write_text(
+        "".join(json.dumps({"track_id": t, "outcome": o, "reason": r}) + "\n" for t, o, r in lines),
+        encoding="utf-8",
+    )
+
+    assert journaled_failed_attempts(path) == {"youtube:a": 2, "youtube:b": 1}
 
 
 class _SamplesSource:

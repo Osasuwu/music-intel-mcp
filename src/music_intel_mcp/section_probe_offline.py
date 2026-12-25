@@ -56,7 +56,7 @@ from .inference import (
     _power_mel,
 )
 from .models import ListenEvent, TrackRef
-from .replay_capture import _rms
+from .replay_capture import _rms, append_journal_line, read_journal_lines
 from .replay_queue import MIN_VALID_PLAYS, _index_events
 from .section_probe import section_probe_dir
 from .shared_store import cache_path, canonical_track_id
@@ -65,7 +65,7 @@ from .stream_decode import (
     StreamDecodeFailedError,
     VideoUnavailableError,
     decode_rejection,
-    is_video_gone,
+    journaled_outcome,
     redact_urls,
 )
 
@@ -530,38 +530,19 @@ class OfflineJournalEntry:
 
 
 def _append_journal(store: UserStore, entry: OfflineJournalEntry) -> None:
-    path = offline_journal_path(store)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(asdict(entry), ensure_ascii=False) + "\n"
-    # A run killed mid-write leaves a last line with no newline: start on a
-    # fresh line so the next entry is not glued to the broken one.
-    if path.exists() and path.stat().st_size:
-        with path.open("rb") as fh:
-            fh.seek(-1, os.SEEK_END)
-            if fh.read(1) != b"\n":
-                line = "\n" + line
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(line)
+    line = json.dumps(asdict(entry), ensure_ascii=False)
+    append_journal_line(offline_journal_path(store), line)
 
 
 def read_offline_journal(store: UserStore) -> dict[str, dict]:
-    """The last journal line per track (a later line supersedes an earlier).
-    A line that does not parse — one cut short by a killed run — is skipped,
-    so its track counts as not yet probed and a resume probes it again."""
-    path = offline_journal_path(store)
-    if not path.exists():
-        return {}
-    lines: dict[str, dict] = {}
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        if not raw.strip():
-            continue
-        try:
-            entry = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(entry, dict) and "track_id" in entry:
-            lines[entry["track_id"]] = entry
-    return lines
+    """The last journal line per track (a later line supersedes an earlier),
+    its outcome read by :func:`journaled_outcome`. A line cut short by a killed
+    run is skipped, so its track counts as not yet probed and a resume probes
+    it again."""
+    return {
+        entry["track_id"]: {**entry, "outcome": journaled_outcome(entry)}
+        for entry in read_journal_lines(offline_journal_path(store))
+    }
 
 
 # Rejections a later run retries: the lookup or search failed (a network
@@ -573,9 +554,6 @@ def _is_retryable(entry: dict) -> bool:
     reason = str(entry.get("reason") or "")
     if entry.get("outcome") == "unmatched":
         return reason.startswith(_RETRYABLE_REASONS)
-    if entry.get("outcome") == "unavailable":
-        # Lines written before #341 journaled a temporary failure this way too.
-        return not is_video_gone(reason)
     return entry.get("outcome") in ("decode_failed", "short")
 
 

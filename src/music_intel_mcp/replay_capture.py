@@ -68,7 +68,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -217,24 +219,44 @@ def _rms(samples: np.ndarray) -> float:
     return float(np.sqrt(np.mean(np.square(samples))))
 
 
-def append_replay_journal_entry(path: Path, entry: ReplayJournalEntry) -> None:
+def append_journal_line(path: Path, line: str) -> None:
+    """Append one JSON line. A run killed mid-write leaves a last line with no
+    newline: start on a fresh line then, so this entry is not glued to it."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            if f.read(1) != b"\n":
+                line = "\n" + line
     with path.open("a", encoding="utf-8") as f:
-        f.write(entry.model_dump_json() + "\n")
+        f.write(line + "\n")
+
+
+def read_journal_lines(path: Path) -> list[dict]:
+    """The entries of a JSONL attempt journal, oldest first. A line that does
+    not parse, one cut short by a killed run, is skipped; a cut inside a
+    character does not stop the read. A missing file has no entries."""
+    if not path.exists():
+        return []
+    entries: list[dict] = []
+    # Split on "\n" only: splitlines() also breaks at U+2028 inside a reason.
+    for line in path.read_text(encoding="utf-8", errors="replace").split("\n"):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and "track_id" in entry and "outcome" in entry:
+            entries.append(entry)
+    return entries
+
+
+def append_replay_journal_entry(path: Path, entry: ReplayJournalEntry) -> None:
+    append_journal_line(path, entry.model_dump_json())
 
 
 def summarize_replay_journal(path: Path) -> dict[str, int]:
     """Per-outcome counts across every journaled attempt (AC5's CLI summary)."""
-    counts: dict[str, int] = {}
-    if not path.exists():
-        return counts
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        entry = json.loads(line)
-        counts[entry["outcome"]] = counts.get(entry["outcome"], 0) + 1
-    return counts
+    return dict(Counter(entry["outcome"] for entry in read_journal_lines(path)))
 
 
 RESUME_SKIP_ATTEMPTS = 2  # silent/short attempts after which a track is given up on
@@ -245,15 +267,9 @@ def journal_handled_track_ids(path: Path) -> set[str]:
     entry, and any with ``RESUME_SKIP_ATTEMPTS`` ``silent``/``short`` entries
     (the first attempt plus its one requeue). ``requeued``, ``yielded``,
     ``set_aside`` and ``play_failed`` entries do not count. A missing journal handles nothing."""
-    if not path.exists():
-        return set()
     done: set[str] = set()
     failures: dict[str, int] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        entry = json.loads(line)
+    for entry in read_journal_lines(path):
         track_id, outcome = entry["track_id"], entry["outcome"]
         if outcome == "ok":
             done.add(track_id)

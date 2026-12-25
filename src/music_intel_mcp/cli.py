@@ -1219,7 +1219,7 @@ _NOT_ATTEMPTS = ("requeued", "run_stopped", "yielded", "set_aside")
 
 def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
     from .replay_capture import replay_journal_path, summarize_replay_journal
-    from .stream_decode import stream_decode_journal_path
+    from .stream_decode import stream_decode_journal_path, summarize_stream_decode_journal
 
     store = _open_store(args)
     counts = summarize_replay_journal(replay_journal_path(store))
@@ -1236,7 +1236,7 @@ def _cmd_replay_journal_summary(args: argparse.Namespace) -> int:
     # but was never read here -- "unavailable" outcomes must be counted
     # separately from loopback replay-capture failures, not silently
     # dropped from the weekly checkpoint.
-    stream_counts = summarize_replay_journal(stream_decode_journal_path(store))
+    stream_counts = summarize_stream_decode_journal(stream_decode_journal_path(store))
     if not stream_counts:
         print("stream-decode journal: no attempts recorded yet")
     else:
@@ -1255,9 +1255,9 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
     ``_cmd_replay_queue`` uses, print the AC8 coverage ceiling against it,
     then decode+analyze each queued track through the real yt-dlp backend
     (#170 AC1), journaling every attempt (AC2). A track a prior run settled is
-    excluded from this run's candidate selection via
-    :func:`journaled_final_track_ids` composed into ``has_audio_analysis``;
-    one whose decode failed for a temporary reason is offered again (#341).
+    left out of this run's queue and of its coverage; one whose decode failed
+    for a temporary reason is offered again, behind the tracks tried less
+    often (#341).
     Nothing is requeued in-loop (:func:`process_stream_decode_queue`)."""
     from .inference import DiscogsEffnetOnnxModel, MtgJamendoClassifier
     from .replay_queue import (
@@ -1268,6 +1268,7 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
     )
     from .stream_decode import (
         YtDlpStreamDecodeSource,
+        journaled_failed_attempts,
         journaled_final_track_ids,
         process_stream_decode_queue,
         stream_decode_journal_path,
@@ -1282,26 +1283,28 @@ def _cmd_replay_capture_youtube(args: argparse.Namespace) -> int:
         resolve_mbid=lambda t: resolver.resolve(t).mbid,
     )
     journal_path = stream_decode_journal_path(store)
-    final_ids = journaled_final_track_ids(journal_path)
-
-    def has_audio_analysis(key: str) -> bool:
-        return store.has_audio_analysis(key) or key in final_ids
+    settled = journaled_final_track_ids(journal_path)
+    failed_attempts = journaled_failed_attempts(journal_path)
 
     ceiling_report = measure_coverage_ceiling(
         events,
-        has_audio_analysis=has_audio_analysis,
+        has_audio_analysis=store.has_audio_analysis,
         min_valid_plays=args.min_valid_plays,
         cap=args.cap,
         resolve_mbid=resolve_mbid,
+        settled=settled,
+        failed_attempts=failed_attempts,
     )
     print(f"coverage ceiling: {ceiling_report.ceiling_coverage:.1%} (target {COVERAGE_TARGET:.0%})")
 
     queue = select_replay_queue(
         events,
-        has_audio_analysis=has_audio_analysis,
+        has_audio_analysis=store.has_audio_analysis,
         min_valid_plays=args.min_valid_plays,
         cap=args.cap,
         resolve_mbid=resolve_mbid,
+        settled=settled,
+        failed_attempts=failed_attempts,
     )
     print(f"replay-capture-youtube: {len(queue)} tracks queued")
 
