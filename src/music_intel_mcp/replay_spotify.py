@@ -192,7 +192,7 @@ class AccountYield:
         self._last_read = now
         try:
             state = self._read_state()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- logged, and reads as a busy account
             logger.warning("playback state unreadable: %s: %s", type(exc).__name__, exc)
             self.reason = ACCOUNT_UNREADABLE
             self._quiet_since = None
@@ -307,7 +307,7 @@ class SpotifyReplayDriver:
                     self._client.resolve_device_id(self._device_name)
                 except DeviceNotFoundError:
                     reason += f"; device '{self._device_name}' not found on re-resolve"
-                except Exception as resolve_exc:  # keep the 404 the run acts on
+                except Exception as resolve_exc:  # noqa: BLE001 -- joins the 404's reason
                     reason += f"; device re-resolve failed: {type(resolve_exc).__name__}"
             raise TrackSkipped(reason) from exc
 
@@ -325,7 +325,7 @@ class SpotifyReplayDriver:
         ours = self._client.device_id
         try:
             state = self._client.playback_state()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 -- logged, and no pause is sent
             logger.warning("pause skipped, playback state unreadable: %s", type(exc).__name__)
             return
         if ours is None or not state.is_playing or state.device_id != ours:

@@ -106,8 +106,9 @@ def run_continuous_capture(
                     if on_error is not None:
                         on_error(now_playing, exc)
                     return
-                except Exception as exc:  # must survive to keep polling (#136) — an
-                    # unattended session shouldn't die on one bad track.
+                except Exception as exc:  # noqa: BLE001 -- handed to on_error
+                    # must survive to keep polling (#136) — an unattended session
+                    # shouldn't die on one bad track.
                     if on_error is not None:
                         on_error(now_playing, exc)
                 else:

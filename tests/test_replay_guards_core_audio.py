@@ -25,7 +25,7 @@ def _default_render_endpoint():
         from pycaw.pycaw import AudioUtilities
 
         return AudioUtilities.GetDeviceEnumerator().GetDefaultAudioEndpoint(0, 1)
-    except Exception:
+    except Exception:  # noqa: BLE001 -- the skip is the answer
         pytest.skip("no active render endpoint on this machine")
 
 

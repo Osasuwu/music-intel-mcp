@@ -656,7 +656,7 @@ def _probe_one(
         return OfflineJournalEntry(track_id, "unmatched", at, reason="no_spotify_id")
     try:
         target = float(spotify_duration_s(track.spotify_id))
-    except Exception as exc:  # a failed lookup rejects this track, not the run
+    except Exception as exc:  # noqa: BLE001 -- journaled; rejects this track, not the run
         return OfflineJournalEntry(
             track_id,
             "unmatched",

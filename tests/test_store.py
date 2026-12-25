@@ -284,7 +284,7 @@ def test_write_audio_analysis_first_write_wins_under_thread_concurrency(tmp_path
             store.write_audio_analysis(
                 track_id="mbid-race", embedding=[tag_value], tags={"genre---x": tag_value}
             )
-        except Exception as exc:  # pragma: no cover - failure path asserted below
+        except Exception as exc:  # noqa: BLE001  # pragma: no cover - asserted below
             errors.append(exc)
 
     threads = [threading.Thread(target=_write, args=(v,)) for v in (1.0, 2.0)]
