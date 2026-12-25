@@ -268,7 +268,10 @@ class SpotifyPlaybackClient:
         ``market=from_token`` makes Spotify report track relinking: a play of
         track A may sound as its regional twin B, reported as ``item`` B with
         ``linked_from`` A, and both uris are kept so A still reads as A. A
-        quiet account (204, empty body) is not playing on any device."""
+        quiet account (204, empty body) is not playing on any device.
+
+        Spotify may also name B alone, with no ``linked_from`` (seen live,
+        #353); :meth:`market_twin_uri` gives the pair beforehand."""
         import httpx
 
         resp = httpx.get(
@@ -288,6 +291,23 @@ class SpotifyPlaybackClient:
             device_id=(state.get("device") or {}).get("id"),
             track_uris=frozenset(u for u in uris if u),
         )
+
+    def market_twin_uri(self, track_id: str) -> str | None:
+        """The uri of the track Spotify plays in the account's market in place
+        of ``track_id`` (track relinking, #353), or None when it plays
+        ``track_id`` itself."""
+        import httpx
+
+        bare_id = track_id.rsplit(":", 1)[-1]
+        resp = httpx.get(
+            f"{SPOTIFY_TRACKS_URL}/{bare_id}",
+            headers=self._headers(),
+            params={"market": "from_token"},
+            timeout=self._timeout,
+        )
+        resp.raise_for_status()
+        answered = resp.json()["id"]
+        return None if answered == bare_id else spotify_track_uri(f"spotify:{answered}")
 
     def track_duration_s(self, track_id: str) -> float:
         """The track's runtime in seconds, from Spotify's ``duration_ms`` --

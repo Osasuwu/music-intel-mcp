@@ -6,7 +6,8 @@ Pieces the ``replay-capture-spotify`` command wires together:
   ReplayDriver` over :class:`~music_intel_mcp.automated_playback.
   SpotifyPlaybackClient`. A busy account at play time is a yield, not a
   failure (#325: replay shares the owner's account); a 404 from the player
-  re-resolves the device. Every other refused play is a
+  re-resolves the device. A track Spotify plays as its market twin counts as
+  the track asked for (#353). Every other refused play is a
   :class:`~music_intel_mcp.automated_playback.TrackSkipped`, which the
   capture journals as ``play_failed``; the queue requeues it once only when
   :func:`is_retryable_play_failure` (a stale-device 404, a repeated
@@ -137,6 +138,8 @@ class PlaybackClient(Protocol):
 
     def playback_state(self) -> PlaybackState: ...
 
+    def market_twin_uri(self, track_id: str) -> str | None: ...
+
     def play(self, track_id: str) -> None: ...
 
     def pause(self, *, device_id: str | None = None) -> None: ...
@@ -152,8 +155,8 @@ class AccountYield:
     :meth:`refresh` reads the playback state and sets :attr:`reason` (None
     when the account is quiet): playing on another device or with no device
     is :data:`ACCOUNT_BUSY`, an unreadable state :data:`ACCOUNT_UNREADABLE`,
-    and the replay's own device playing a uri outside the one replay last
-    asked for (:meth:`expect`) :data:`TAKEOVER`. The replay's device still on
+    and the replay's own device playing a uri outside the ones replay last
+    expected (:meth:`expect`) :data:`TAKEOVER`. The replay's device still on
     that last track is the replay's own lag, not someone else.
 
     Called, it is a run-control source: it reads at most every ``poll_s``,
@@ -183,7 +186,7 @@ class AccountYield:
         self.reason: str | None = None
 
     def expect(self, uris: Iterable[str]) -> None:
-        """The uris the replay's device is about to play."""
+        """The uris the track about to play on the replay's device answers to."""
         self._expected = frozenset(uris)
 
     def refresh(self) -> PlaybackState | None:
@@ -216,10 +219,10 @@ class AccountYield:
             return TAKEOVER
         return None
 
-    def confirm(self, uri: str) -> str | None:
+    def confirm(self) -> str | None:
         """Whether the replay's device is the active one and still playing
-        ``uri`` (the item's uri or its ``linked_from``), read now: None, or
-        the reason the capture under way must be discarded (#325). The answer
+        the track last expected (:meth:`expect`), read now: None, or the
+        reason the capture under way must be discarded (#325). The answer
         becomes :attr:`reason`, so a failed check pauses the run at its next
         poll until the account has read quiet for ``quiet_resume_s``, counted
         from the first quiet read after it."""
@@ -230,7 +233,7 @@ class AccountYield:
             reason = ACCOUNT_BUSY if state.is_playing else DEVICE_INACTIVE
         elif not state.is_playing:
             reason = DEVICE_PAUSED
-        elif uri not in state.track_uris:
+        elif state.track_uris.isdisjoint(self._expected):
             reason = TAKEOVER
         else:
             reason = None
@@ -287,6 +290,10 @@ class SpotifyReplayDriver:
     def play(self, track: TrackRef) -> None:
         if track.spotify_id is None:
             raise TrackSkipped(MISSING_SPOTIFY_ID)
+        uri = f"spotify:{track.spotify_id}"
+        # Looked up before the account check, so nothing slow sits between
+        # reading the account quiet and the play.
+        answers_to = self._uris_of(uri)
         self.account.refresh()
         if self.account.reason is not None:
             # Before the play nothing of this track is playing, so a takeover
@@ -294,8 +301,7 @@ class SpotifyReplayDriver:
             # busy, a pure yield that marks no track (#325, decision 6).
             reason = self.account.reason
             raise PlayYielded(ACCOUNT_BUSY if reason == TAKEOVER else reason)
-        uri = f"spotify:{track.spotify_id}"
-        self.account.expect({spotify_track_uri(uri)})
+        self.account.expect(answers_to)
         try:
             self._client.play(uri)
         except SpotifyPlayRejected as exc:
@@ -311,10 +317,25 @@ class SpotifyReplayDriver:
                     reason += f"; device re-resolve failed: {type(resolve_exc).__name__}"
             raise TrackSkipped(reason) from exc
 
+    def _uris_of(self, uri: str) -> set[str]:
+        """The uris the player may report for ``uri``: its own and its market
+        twin's. The player's state may name the twin alone (#353), so the pair
+        is looked up beforehand. A failed lookup costs a relinked track its
+        capture, never the run: only the requested uri is then ours."""
+        uris = {spotify_track_uri(uri)}
+        try:
+            twin = self._client.market_twin_uri(uri)
+        except Exception as exc:  # noqa: BLE001 -- logged; only the asked uri is then ours
+            logger.warning("market twin lookup failed: %s", type(exc).__name__)
+        else:
+            if twin is not None:
+                uris.add(twin)
+        return uris
+
     def confirm_playback(self, track: TrackRef) -> str | None:
         """The end-of-window check (#325, :meth:`AccountYield.confirm`) for
-        ``track``, which :meth:`play` has started; None keeps the capture."""
-        return self.account.confirm(spotify_track_uri(f"spotify:{track.spotify_id}"))
+        ``track``, the one :meth:`play` started last; None keeps the capture."""
+        return self.account.confirm()
 
     def pause(self) -> None:
         """Pause the replay's own device, and only when a fresh state read

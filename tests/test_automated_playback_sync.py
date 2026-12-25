@@ -359,6 +359,26 @@ def test_playback_state_of_a_quiet_account_plays_nothing_nowhere():
     assert (state.is_playing, state.device_id, state.track_uris) == (False, None, frozenset())
 
 
+@pytest.mark.parametrize(
+    ("answered", "twin"),
+    [("BBB", "spotify:track:BBB"), ("AAA", None)],
+    ids=["relinked", "not-relinked"],
+)
+def test_market_twin_uri_is_the_other_track_the_market_lookup_answers(answered, twin):
+    # #353: asked in the token's market, /tracks/{id} answers with the track
+    # Spotify would play, which is not always the one asked for.
+    client = _client()
+    body = {"id": answered, "uri": f"spotify:track:{answered}"}
+    with respx.mock(assert_all_called=True) as router:
+        route = router.get(f"{SPOTIFY_TRACKS_URL}/AAA").mock(
+            return_value=httpx.Response(200, json=body)
+        )
+        found = client.market_twin_uri("spotify:AAA")
+
+    assert route.calls[0].request.url.params["market"] == "from_token"
+    assert found == twin
+
+
 def test_track_duration_s_reads_duration_ms_from_tracks_endpoint():
     client = _client()
     with respx.mock(assert_all_called=True) as router:
