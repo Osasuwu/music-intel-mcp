@@ -11,6 +11,10 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import subprocess
+import sys
+import types
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,7 +33,7 @@ from music_intel_mcp.models import ListenEvent, PlayContext, TrackRef
 from music_intel_mcp.replay_queue import MIN_VALID_PLAYS
 from music_intel_mcp.shared_store import canonical_track_id
 from music_intel_mcp.store import UserStore
-from music_intel_mcp.stream_decode import FakeStreamDecodeSource
+from music_intel_mcp.stream_decode import FakeStreamDecodeSource, YtDlpStreamDecodeSource
 
 
 def _userstore_calls(module_path: Path) -> list[int]:
@@ -274,6 +278,87 @@ def test_capture_with_a_pool_writes_the_analysis_to_the_pool_not_the_root(tmp_pa
     # participant root does not -- purging the root cannot lose it.
     assert UserStore(root=tmp_path / "elsewhere", pool_root=pool).has_audio_analysis(key)
     assert not UserStore(root=root).has_audio_analysis(key)
+
+
+def test_a_track_whose_stream_failed_is_decoded_by_the_next_run(tmp_path, monkeypatch):
+    """#341: one 403 answer used to take the track out of every later run."""
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    working_source = _fake_capture_leg(monkeypatch)
+
+    class _YoutubeDL(contextlib.nullcontext):
+        def __init__(self, opts) -> None:
+            super().__init__(self)
+
+        def extract_info(self, url, download=False):
+            return {"url": "https://example.invalid/stream"}
+
+    def _fail(cmd, **kwargs):
+        raise subprocess.CalledProcessError(1, cmd, stderr=b"Server returned 403 Forbidden")
+
+    utils = types.SimpleNamespace(DownloadError=type("DownloadError", (Exception,), {}))
+    with monkeypatch.context() as first_run:
+        first_run.setitem(
+            sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=_YoutubeDL, utils=utils)
+        )
+        first_run.setattr(subprocess, "run", _fail)
+        first_run.setattr(
+            "music_intel_mcp.stream_decode.YtDlpStreamDecodeSource", YtDlpStreamDecodeSource
+        )
+        assert _capture(root, pool) == 0
+    key = canonical_track_id(_TRACK)
+    assert not UserStore(root=root, pool_root=pool).has_audio_analysis(key)
+
+    assert _capture(root, pool) == 0
+
+    assert working_source.decoded_youtube_ids == ["yt1"]
+    assert UserStore(root=root, pool_root=pool).has_audio_analysis(key)
+
+
+def test_a_run_reads_past_a_cut_journal_line_and_leaves_a_settled_track(
+    tmp_path, monkeypatch, capsys
+):
+    """A run killed while writing leaves half a line, cut inside a character here."""
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    source = _fake_capture_leg(monkeypatch)
+    key = canonical_track_id(_TRACK)
+    cut = '{"track_id": "youtube:x", "outcome": "decode_failed", "reason": "you\u2019'
+    (root / "stream_decode_journal.jsonl").write_bytes(
+        f'{{"track_id": "{key}", "outcome": "silent"}}\n{cut}'.encode()[:-1]
+    )
+
+    assert _capture(root, pool) == 0
+
+    assert source.decoded_youtube_ids == []
+    assert "coverage ceiling: 0.0%" in capsys.readouterr().out
+
+
+def test_a_run_offers_an_untried_track_before_one_that_failed(tmp_path, monkeypatch):
+    root, pool = tmp_path / "data" / "participants" / "p1", tmp_path / "pool"
+    _seed_history(root)
+    other = TrackRef(name="Track Two", artist="Artist B", youtube_id="yt2")
+    UserStore(root=root).append_events(
+        [
+            ListenEvent(
+                track=other,
+                played_at=datetime(2026, 2, day, tzinfo=UTC),
+                source="youtube_music",
+                context=PlayContext(ms_played=180_000),
+            )
+            for day in range(1, MIN_VALID_PLAYS + 1)
+        ]
+    )
+    source = _fake_capture_leg(monkeypatch)
+    (root / "stream_decode_journal.jsonl").write_text(
+        f'{{"track_id": "{canonical_track_id(_TRACK)}", "outcome": "decode_failed"}}\n',
+        encoding="utf-8",
+    )
+
+    args = ["replay-capture-youtube", "--data-dir", str(root), "--pool-dir", str(pool)]
+    assert cli.main([*args, "--cap", "1"]) == 0
+
+    assert source.decoded_youtube_ids == ["yt2"]
 
 
 def test_a_second_participant_does_not_re_decode_a_pooled_track(tmp_path, monkeypatch):
