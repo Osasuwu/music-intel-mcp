@@ -586,3 +586,16 @@ def test_one_app_playing_two_things_at_once_is_not_recorded():
     both = [web_app, tab, other]
     assert _select_now_playing(both, resolver=everything, on_drop=drops.append) is other.info
     assert drops == [web_app.info, tab.info]
+
+
+def test_await_drains_an_operation_that_is_not_a_coroutine():
+    """A WinRT operation is awaitable but not a coroutine; before Python 3.14
+    ``asyncio.run`` refuses it, and the tray reported no track at all."""
+    from music_intel_mcp.nowplaying import _await
+
+    class Operation:
+        def __await__(self):
+            yield
+            return "manager"
+
+    assert _await(Operation()) == "manager"

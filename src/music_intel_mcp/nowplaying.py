@@ -190,10 +190,17 @@ _SESSION_READ_RETRY_S = 0.1
 
 def _await(async_op):
     """Synchronously drain a WinRT ``IAsyncOperation`` (winsdk has no bundled
-    sync helper); used only by the production SMTC path, never in tests."""
+    sync helper); used only by the production SMTC path.
+
+    The operation is awaited inside a coroutine because ``asyncio.run`` takes
+    any awaitable only since Python 3.14. On 3.11-3.13 it raises ValueError for
+    this one, and the collector never saw a track there."""
     import asyncio
 
-    return asyncio.run(async_op)
+    async def drain():
+        return await async_op
+
+    return asyncio.run(drain())
 
 
 @dataclass

@@ -217,8 +217,8 @@ def _record_window(
     head: int | None = None  # samples still to drop
     with closing(track_sound(capture, lost)) as sound:
         for frame in sound:
-            if frame is None:
-                pieces.clear()
+            if frame is None or not frame.samples.any():
+                pieces.clear()  # never a window with a hole, or with a stretch of nothing
                 continue
             if head is None:
                 head = round(head_s * frame.sample_rate)
