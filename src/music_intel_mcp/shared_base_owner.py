@@ -28,6 +28,8 @@ from typing import Any
 
 from . import __version__
 from .shared_base import (
+    CODE_ALPHABET,
+    CODE_LENGTH,
     SHARED_CODE_ENV,
     SHARED_KEY_ENV,
     SHARED_URL_ENV,
@@ -41,8 +43,6 @@ from .shared_base import (
 from .shared_store import canonical_track_id
 from .store import UserStore, open_user_store
 
-CODE_ALPHABET = "abcdefghijklmnopqrstuvwxyz234567"
-CODE_LENGTH = 26  # 130 bits
 INSTALLER_STEM = "music-intel-setup"
 _PULL_PAGE = 200
 _OWN_SOURCES = ("live", "replay", "stream_decode")
