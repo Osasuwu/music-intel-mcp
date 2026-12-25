@@ -5,7 +5,7 @@ background thread behind a ``pystray`` icon so a non-technical user can
 start collection with a double-click and stop it from the tray menu, instead
 of a terminal invocation (``music-intel capture-loop``). This is the narrow
 live-capture-supervision UI the "Engine-first scope" invariant carves out —
-not a general product UI, which stays out of V0/V1 per CONTEXT.md.
+not a general product UI, which stays out of V0/V1 per GLOSSARY.md.
 
 Opt-in ``desktop`` extra (``pystray`` + ``Pillow``); this module is never
 imported by the core pipeline, only by its own console-script entry point

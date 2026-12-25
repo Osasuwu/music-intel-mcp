@@ -30,7 +30,7 @@ own missing-file-is-empty stance.
 Greenfield for #102 — nothing in the repo touched MB's artist/relationship
 tables before this. Three raw tables are joined (same column-layout caveat as
 above; unverified against a real dump in this environment, per the documented
-MusicBrainz schema — see CONTEXT.md for the "no dump present" note):
+MusicBrainz schema — see GLOSSARY.md for the "no dump present" note):
 
 - ``url``           : id(0), **gid(1)**, **url(2)**, edits_pending
 - ``l_artist_url``  : id(0), link, **entity0(2)** (artist.id), **entity1(3)** (url.id), ...

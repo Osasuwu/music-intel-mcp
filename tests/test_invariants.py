@@ -6,7 +6,7 @@ is already locked in code and decisions, through the public ``analyze()`` seam �
 so a regression in any pillar trips here instead of silently shipping:
 
 - **honest-empty** — no enrichment → a valid, well-formed, round-trippable
-  artifact with empty sections; roots are never fabricated (CONTEXT.md
+  artifact with empty sections; roots are never fabricated (GLOSSARY.md
   §Invariants).
 - **transparent-rejection** — a candidate that *forms* but fails a hard floor
   lands in ``quality_log[]`` with a named ``failed_test``; nothing is silently

@@ -26,7 +26,7 @@ pair agreed within 60 seconds with no seasonal (DST-like) drift. ``endTime`` is
 lookup or offset conversion is applied (supersedes the earlier zone-reuse
 assumption floated before this was checked against real data).
 
-**Identity (Spotify-only scope, decision — see CONTEXT.md):** Account Data rows
+**Identity (Spotify-only scope, decision — see GLOSSARY.md):** Account Data rows
 carry no ``spotify_track_uri``, only ``trackName``/``artistName``. To let these
 rows share a canonical id with the richer ESH rows for the same play (rather
 than permanently forking onto the ``name:`` identity rung), each row is looked

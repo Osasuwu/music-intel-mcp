@@ -88,7 +88,7 @@ A `workflow_dispatch` run counts only when its `display_title` embeds both the P
 
 **Code (requires review):**
 - Anything in `docs/` except markdown and images under `docs/domain/`
-- Every root file not named in the allow-list above (includes `AGENTS.md`, `CONTEXT.md`, `INVARIANTS.md`, `CLAUDE.md`)
+- Every root file not named in the allow-list above (includes `AGENTS.md`, `GLOSSARY.md`, `INVARIANTS.md`, `CLAUDE.md`)
 - `.claude/` configuration and hooks
 - `.github/` workflows and scripts
 - `src/`, `tests/`, `native/`, `schemas/`, and all production code

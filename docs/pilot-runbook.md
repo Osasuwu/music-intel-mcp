@@ -2,7 +2,7 @@
 
 Operational procedure for the closed pilot described in [`docs/domain/multi-user-pilot.md`](domain/multi-user-pilot.md). This is the node operator's checklist, not product documentation — it exists so onboarding, the day-0 data request, and teardown happen the same way every time, and so a participant's data is never kept around longer than the pilot requires.
 
-Two participant types, per CONTEXT.md:
+Two participant types, per GLOSSARY.md:
 
 - **Type A** — has a PC, runs the full local system (`music-intel-desktop`) themselves.
 - **Type B** — phone-only, sends a one-shot Extended Streaming History (ESH) export to the node operator and gets a `RootProfile` file back. Everything in this runbook that talks about "the node" or "the operator" is about running the pipeline on a type B participant's behalf.

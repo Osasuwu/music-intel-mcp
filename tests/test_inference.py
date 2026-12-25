@@ -99,7 +99,7 @@ def test_check_rss_ceiling_does_not_raise_when_under_ceiling() -> None:
 # #175: onnxruntime's default CPU memory arena drove peak RSS for this chain to
 # ~2467MB, ~65% over PEAK_RSS_CEILING_MB -- disabling the arena/mem-pattern
 # brought a real measured run to ~900MB (see scripts/benchmark_onnx_engine.py
-# docstring / CONTEXT.md for the full re-measurement). Asserted here on the
+# docstring / GLOSSARY.md for the full re-measurement). Asserted here on the
 # SessionOptions object itself, not by re-running the real (network+model,
 # onnx-bench-extra-only) benchmark in the default unit-test suite.
 def test_low_memory_onnx_session_options_disables_arena_and_mem_pattern() -> None:

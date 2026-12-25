@@ -1,8 +1,8 @@
 # INVARIANTS.md — music-intel-mcp domain invariants
 
-Extracted from `CONTEXT.md`'s `## Invariants` section (moved here, not duplicated) so these
+Extracted from `GLOSSARY.md`'s `## Invariants` section (moved here, not duplicated) so these
 survive as the one part of the domain model that arrives in every agent session via `AGENTS.md`'s
-`@INVARIANTS.md` import, without the session having to fetch all of `CONTEXT.md`. `CONTEXT.md`
+`@INVARIANTS.md` import, without the session having to fetch all of `GLOSSARY.md`. `GLOSSARY.md`
 stays the authoritative source for terminology, architecture, and everything else in the domain
 model — grill sessions that touch invariants edit this file directly.
 
