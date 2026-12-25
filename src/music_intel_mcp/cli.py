@@ -64,6 +64,7 @@ from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
 
+from . import shared_base_owner
 from .account_data import (
     AccountDataStats,
     diff_libraries,
@@ -2741,6 +2742,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_near_dup_apply.add_argument("report", help="path to a reviewed scan report JSON file")
     p_near_dup_apply.set_defaults(func=_cmd_near_dup_apply)
+
+    shared_base_owner.register(sub)
 
     _add_pool_dir(parser)
     return parser

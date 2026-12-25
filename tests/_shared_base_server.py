@@ -1,0 +1,98 @@
+"""A real Postgres with the shared embedding base in it (#265)."""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import httpx
+import psycopg
+import pytest
+
+from music_intel_mcp.shared_base_owner import code_hash, new_code
+
+SCHEMA = Path(__file__).resolve().parents[1] / "supabase" / "shared_base" / "schema.sql"
+
+
+@pytest.fixture(scope="session")
+def shared_base_pg(tmp_path_factory):
+    import pgserver
+
+    server = pgserver.get_server(tmp_path_factory.mktemp("pg"))
+    yield server
+    server.cleanup()
+
+
+class SharedBaseServer:
+    """One freshly applied base."""
+
+    def __init__(self, admin: psycopg.Connection, owner: str) -> None:
+        self.admin = admin
+        self.owner = owner
+        self.requests: list[httpx.Request] = []
+
+    def call(self, function: str, **arguments):
+        """As a stranger with the publishable key: role ``anon``, one function."""
+        placeholders = ", ".join(f"{name} => %({name})s" for name in arguments)
+        params = {
+            name: json.dumps(value) if isinstance(value, list | dict) else value
+            for name, value in arguments.items()
+        }
+        with self.admin.transaction():
+            self.admin.execute("set local role anon")
+            return self.admin.execute(
+                f"select public.{function}({placeholders})", params
+            ).fetchone()[0]
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        """As Supabase's REST endpoint: ``POST /rest/v1/rpc/<function>``, the
+        arguments as a JSON object, a Postgres error as its SQLSTATE."""
+        self.requests.append(request)
+        prefix = "/rest/v1/rpc/"
+        assert request.method == "POST" and request.url.path.startswith(prefix)
+        assert request.headers["apikey"] == "publishable"
+        try:
+            result = self.call(request.url.path.removeprefix(prefix), **json.loads(request.content))
+        except psycopg.Error as exc:
+            status = 401 if exc.sqlstate == "42501" else 400
+            return httpx.Response(status, json={"code": exc.sqlstate, "message": str(exc)})
+        return httpx.Response(200, json=result)
+
+    def invite(self) -> tuple[int, str]:
+        code = new_code()
+        return self.call("shared_invite", p_code=self.owner, p_new_code_hash=code_hash(code)), code
+
+    def send(self, code: str, *records, app_version="1.0"):
+        return self.call(
+            "shared_contribute", p_code=code, p_app_version=app_version, p_records=list(records)
+        )
+
+    def rows(self) -> list[dict]:
+        return self.call("shared_pull", p_code=self.owner, p_after=0, p_limit=200)
+
+    def sql(self, query: str, *params):
+        return self.admin.execute(query, params).fetchall()
+
+
+@pytest.fixture
+def shared_base(shared_base_pg, request):
+    name = re.sub(r"\W", "_", request.node.name.lower())[:50]
+    uri = shared_base_pg.get_uri()
+    with psycopg.connect(uri, autocommit=True) as root:
+        root.execute(f'drop database if exists "{name}"')
+        root.execute(f'create database "{name}"')
+        for role in ("anon", "authenticated"):
+            if not root.execute("select 1 from pg_roles where rolname = %s", (role,)).fetchone():
+                root.execute(f"create role {role}")
+    with psycopg.connect(uri, dbname=name, autocommit=True) as admin:
+        # As in a Supabase project: public roles get execute on every new function.
+        admin.execute(
+            "alter default privileges in schema public grant execute on functions "
+            "to anon, authenticated"
+        )
+        cursor = admin.execute(SCHEMA.read_text(encoding="utf-8"))
+        while cursor.nextset():
+            pass
+        [(owner,)] = cursor.fetchall()
+        yield SharedBaseServer(admin, owner)
