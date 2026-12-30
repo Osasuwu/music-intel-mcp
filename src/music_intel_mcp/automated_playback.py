@@ -78,6 +78,12 @@ class AmbiguousDeviceError(LookupError):
     (Chrome)", and a play must not land on the one nobody captures."""
 
 
+class TrackNotInMarketError(RuntimeError):
+    """Raised by :meth:`SpotifyPlaybackClient.market_twin_uri` when Spotify
+    offers neither the track nor a twin of it in the account's market: a play
+    of it is always refused with a 403."""
+
+
 class SpotifyPlayRejected(RuntimeError):
     """Raised by :meth:`SpotifyPlaybackClient.play` when Spotify rejects the
     play with 404 (device gone) or 403 (premium-required / restricted) (#159
@@ -295,7 +301,9 @@ class SpotifyPlaybackClient:
     def market_twin_uri(self, track_id: str) -> str | None:
         """The uri of the track Spotify plays in the account's market in place
         of ``track_id`` (track relinking, #353), or None when it plays
-        ``track_id`` itself."""
+        ``track_id`` itself. Raises :class:`TrackNotInMarketError` when the
+        market has neither. Only the restriction reason ``market`` says so:
+        ``product`` and ``explicit`` are about the account, not the track."""
         import httpx
 
         bare_id = track_id.rsplit(":", 1)[-1]
@@ -306,7 +314,11 @@ class SpotifyPlaybackClient:
             timeout=self._timeout,
         )
         resp.raise_for_status()
-        answered = resp.json()["id"]
+        body = resp.json()
+        restriction = (body.get("restrictions") or {}).get("reason")
+        if body.get("is_playable") is False and restriction == "market":
+            raise TrackNotInMarketError(f"{track_id} is not available in the account's market")
+        answered = body["id"]
         return None if answered == bare_id else spotify_track_uri(f"spotify:{answered}")
 
     def track_duration_s(self, track_id: str) -> float:
