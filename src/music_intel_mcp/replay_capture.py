@@ -122,7 +122,7 @@ DEFAULT_REPLAY_WINDOW_S = 120.0
 SILENCE_POLL_INTERVAL_S = 0.5
 MAX_SILENCE_WAIT_S = 20.0  # #275: 11.3 s start observed live; a cold tab start is slower still
 CONFIRM_LEAD_S = 5.0
-"""How long before the end of a whole-track window the playback check runs
+"""How long before the end of the track the playback check runs at the latest
 (#325): at the very end the player may already have stopped or moved on."""
 
 ReplayOutcome = Literal[
@@ -412,9 +412,9 @@ def run_replay_capture(
     ``KeyboardInterrupt`` propagates after the same cleanup.
 
     ``confirm_playback`` (#325), when given, is asked once per capture
-    whether ``track`` still plays where it should: :data:`CONFIRM_LEAD_S`
-    before the end of a window that holds the whole track, at the end of one
-    that cuts it. A reason ends the attempt ``yielded`` with that reason and
+    whether ``track`` still plays where it should: at the end of the window,
+    but no later than :data:`CONFIRM_LEAD_S` before the track itself ends. A
+    reason ends the attempt ``yielded`` with that reason and
     the buffer discarded; an exception from it is the attempt's ``error``.
 
     ``repeated_takeover`` (#325), when given, turns a yield whose reason it
@@ -558,11 +558,13 @@ def run_replay_capture(
                 )
             if _rms(frame.samples) >= rms_threshold:
                 window_samples = _window_samples(window_len, frame.sample_rate)
-                # A track cut by the window plays on past it: check at the
-                # end. A whole track may have stopped by then: check earlier.
-                check_samples = window_samples
-                if duration_s <= max_window_s:
-                    check_samples -= round(CONFIRM_LEAD_S * frame.sample_rate)
+                # Check at the window's end, but never later than
+                # CONFIRM_LEAD_S before the track's own end, where the player
+                # stops by itself. The window opens on the first sound, so a
+                # quiet start (``waited``) has already used up that much of
+                # the track.
+                until_check_s = min(window_len, duration_s - waited - CONFIRM_LEAD_S)
+                check_samples = round(until_check_s * frame.sample_rate)
                 # Room for the window plus the read that crosses it: the ring
                 # must not evict here, or its total hovers just under a window
                 # that the read size does not divide and the loop never ends

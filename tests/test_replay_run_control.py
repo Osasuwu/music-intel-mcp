@@ -160,8 +160,8 @@ def _run(store, queue, *, capture, driver, keep_awake=None, source=None, **kw):
         embedding_model=InMemoryEmbeddingModel(vector=np.array([0.1], dtype=np.float32)),
         classifier=InMemoryClassifier(result=ClassifierResult(tags={"g": 0.9})),
         max_window_s=kw.pop("max_window_s", 0.05),
-        poll_interval_s=0.01,
-        max_silence_wait_s=0.02,
+        poll_interval_s=kw.pop("poll_interval_s", 0.01),
+        max_silence_wait_s=kw.pop("max_silence_wait_s", 0.02),
         keep_awake=keep_awake or _KeepAwake(),
         control_source=source,
         pause_poll_s=0.0,
@@ -422,12 +422,17 @@ def test_a_stop_before_a_track_plays_nothing(tmp_path):
 
 
 class _CountingCapture(_Capture):
-    def __init__(self) -> None:
+    """Counts reads; the first ``quiet_reads`` of them are zeros."""
+
+    def __init__(self, *, quiet_reads: int = 0) -> None:
         super().__init__()
         self.reads = 0
+        self.quiet_reads = quiet_reads
 
     def read(self, duration_s: float) -> AudioFrame:
         self.reads += 1
+        if self.reads <= self.quiet_reads:
+            return AudioFrame(samples=np.zeros((800, 1), dtype=np.float32), sample_rate=16000)
         return super().read(duration_s)
 
 
@@ -456,24 +461,30 @@ def test_a_capture_whose_playback_check_fails_is_discarded_and_yields(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("duration", "max_window_s", "reads_at_check"),
+    ("duration", "max_window_s", "quiet_reads", "reads_at_check"),
     [
         # Whole track (10 s, inside the 120 s window): 5 s before its end,
         # while it still plays -- at its end the player may already have
         # stopped or moved on. 0.05 s per read: 5 s in = 100 reads.
-        (10.0, 120.0, 100),
+        (10.0, 120.0, 0, 100),
         # A track that exactly fills the window is still whole.
-        (10.0, 10.0, 100),
+        (10.0, 10.0, 0, 100),
         # Truncated (10 s track, 2 s window): the track plays past the
         # window, so the check runs at the window's end, 40 reads in.
-        (10.0, 2.0, 40),
+        (10.0, 2.0, 0, 40),
+        # Cut by 1 s only: at the window's end the track is about to stop, so
+        # the check still runs 5 s before the track's end.
+        (10.0, 9.0, 0, 100),
+        # 3 s of quiet start: the window opens on the first sound and so
+        # closes after the track's end; the check stays 5 s before that end.
+        (10.0, 120.0, 60, 100),
     ],
 )
-def test_the_playback_check_runs_5_s_before_a_whole_track_ends_or_at_a_cut_windows_end(
-    tmp_path, duration, max_window_s, reads_at_check
+def test_the_playback_check_runs_at_the_windows_end_but_5_s_before_the_track_ends(
+    tmp_path, duration, max_window_s, quiet_reads, reads_at_check
 ):
     store = UserStore(root=tmp_path)
-    capture = _CountingCapture()
+    capture = _CountingCapture(quiet_reads=quiet_reads)
     reads_at: list[int] = []
 
     def confirm(track: TrackRef) -> str | None:
@@ -488,6 +499,8 @@ def test_the_playback_check_runs_5_s_before_a_whole_track_ends_or_at_a_cut_windo
         confirm_playback=confirm,
         duration=duration,
         max_window_s=max_window_s,
+        poll_interval_s=0.05,  # what one read of the fake holds
+        max_silence_wait_s=5.0,
     )
 
     assert [r.outcome for r in results] == ["ok"]
