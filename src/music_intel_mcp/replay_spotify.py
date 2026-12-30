@@ -48,11 +48,13 @@ from .automated_playback import (
     DeviceNotFoundError,
     PlaybackState,
     SpotifyPlayRejected,
+    TrackNotInMarketError,
     TrackSkipped,
 )
 from .models import TrackRef
 from .replay_capture import (
     DEFAULT_REPLAY_WINDOW_S,
+    NOT_IN_MARKET,
     TAKEOVER_REPEATED,
     PlayYielded,
     ReplayCaptureOutcome,
@@ -321,11 +323,14 @@ class SpotifyReplayDriver:
     def _uris_of(self, uri: str) -> set[str]:
         """The uris the player may report for ``uri``: its own and its market
         twin's. The player's state may name the twin alone (#353), so the pair
-        is looked up beforehand. A failed lookup costs a relinked track its
+        is looked up beforehand. A track the market does not have is skipped
+        there and then, before any play. A failed lookup costs a relinked track its
         capture, never the run: only the requested uri is then ours."""
         uris = {spotify_track_uri(uri)}
         try:
             twin = self._client.market_twin_uri(uri)
+        except TrackNotInMarketError as exc:
+            raise TrackSkipped(NOT_IN_MARKET) from exc
         except Exception as exc:  # noqa: BLE001 -- logged; only the asked uri is then ours
             logger.warning("market twin lookup failed: %s", type(exc).__name__)
         else:

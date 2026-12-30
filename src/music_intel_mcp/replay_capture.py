@@ -266,13 +266,14 @@ RESUME_SKIP_ATTEMPTS = 2  # silent/short attempts after which a track is given u
 def journal_handled_track_ids(path: Path) -> set[str]:
     """Track ids a resumed run must not play again (#277): any with an ``ok``
     entry, and any with ``RESUME_SKIP_ATTEMPTS`` ``silent``/``short`` entries
-    (the first attempt plus its one requeue). ``requeued``, ``yielded``,
-    ``set_aside`` and ``play_failed`` entries do not count. A missing journal handles nothing."""
+    (the first attempt plus its one requeue), and any ``play_failed`` with
+    reason :data:`NOT_IN_MARKET`. ``requeued``, ``yielded``, ``set_aside`` and
+    other ``play_failed`` entries do not count. A missing journal handles nothing."""
     done: set[str] = set()
     failures: dict[str, int] = {}
     for entry in read_journal_lines(path):
         track_id, outcome = entry["track_id"], entry["outcome"]
-        if outcome == "ok":
+        if outcome == "ok" or (outcome == "play_failed" and entry.get("reason") == NOT_IN_MARKET):
             done.add(track_id)
         elif outcome in ("silent", "short"):
             failures[track_id] = failures.get(track_id, 0) + 1
@@ -338,6 +339,10 @@ TAKEOVER_REPEATED = "takeover_repeated"
 """Reason prefix of the ``play_failed`` a track's second takeover in a row
 ends with (#325): the owner took it back twice, so it spends its one
 requeue and counts toward the failure streak instead of yielding again."""
+NOT_IN_MARKET = "not_in_market"
+"""Reason of the ``play_failed`` of a track Spotify does not offer in the
+account's market. It says nothing about the player, so it does not count
+toward the failure streak, and a resumed run does not try the track again."""
 RUN_TRACK_ID = "__run__"
 """``track_id`` of the one journal line a run writes when it ends (#279)."""
 
@@ -729,7 +734,8 @@ def process_replay_queue(
     track and before every capture read; ``stop`` ends the run. The run also
     stops after :data:`SILENT_STREAK_LIMIT` consecutive ``silent`` attempts
     or :data:`FAILURE_STREAK_LIMIT` consecutive ``play_failed`` /
-    ``sample_rate_mismatch`` / ``error`` / ``short`` ones; ``ok`` resets both
+    ``sample_rate_mismatch`` / ``error`` / ``short`` ones, a ``play_failed``
+    with reason :data:`NOT_IN_MARKET` left out; ``ok`` resets both
     streaks, ``yielded`` and ``stopped`` leave them. ``keep_awake`` is
     released at run end whatever happens. With ``journal_path`` set, the run
     ends with one journal line, ``track_id`` :data:`RUN_TRACK_ID`, outcome
@@ -834,7 +840,7 @@ def process_replay_queue(
                 silent_streak = failure_streak = 0
             elif outcome.outcome == "silent":
                 silent_streak += 1
-            elif outcome.outcome in _FAILURE_OUTCOMES:
+            elif outcome.outcome in _FAILURE_OUTCOMES and outcome.reason != NOT_IN_MARKET:
                 failure_streak += 1
 
             if outcome.outcome == "yielded":

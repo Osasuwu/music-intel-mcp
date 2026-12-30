@@ -23,6 +23,7 @@ from music_intel_mcp.automated_playback import (
     PlayAttempt,
     SpotifyPlaybackClient,
     SpotifyPlayRejected,
+    TrackNotInMarketError,
     attempt_play,
 )
 from music_intel_mcp.models import TrackRef
@@ -377,6 +378,22 @@ def test_market_twin_uri_is_the_other_track_the_market_lookup_answers(answered, 
 
     assert route.calls[0].request.url.params["market"] == "from_token"
     assert found == twin
+
+
+@pytest.mark.parametrize(("reason", "missing"), [("market", True), ("product", False)])
+def test_only_a_market_restriction_means_the_track_is_not_in_the_market(reason, missing):
+    # Bodies as the live API answered on 2026-12-30 for tracks it plays with a
+    # 403. "product" is the account's plan: skipping on it would settle the
+    # whole queue once a subscription lapses.
+    client = _client()
+    body = {"id": "AAA", "is_playable": False, "restrictions": {"reason": reason}}
+    with respx.mock(assert_all_called=True) as router:
+        router.get(f"{SPOTIFY_TRACKS_URL}/AAA").mock(return_value=httpx.Response(200, json=body))
+        if missing:
+            with pytest.raises(TrackNotInMarketError):
+                client.market_twin_uri("spotify:AAA")
+        else:
+            assert client.market_twin_uri("spotify:AAA") is None
 
 
 def test_track_duration_s_reads_duration_ms_from_tracks_endpoint():

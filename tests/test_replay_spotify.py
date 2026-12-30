@@ -20,6 +20,7 @@ from music_intel_mcp.automated_playback import (
     DeviceNotFoundError,
     PlaybackState,
     SpotifyPlayRejected,
+    TrackNotInMarketError,
     TrackSkipped,
 )
 from music_intel_mcp.capture import AudioFrame
@@ -85,6 +86,7 @@ class _Client:
         self.state_error: Exception | None = None
         self.twins: dict[str, str] = {}
         self.twin_error: Exception | None = None
+        self.not_in_market: set[str] = set()
         self.violations: list[tuple] = []
 
     def playback_state(self) -> PlaybackState:
@@ -97,6 +99,8 @@ class _Client:
         self.calls.append(("twin?", track_id))
         if self.twin_error is not None:
             raise self.twin_error
+        if track_id in self.not_in_market:
+            raise TrackNotInMarketError(track_id)
         return self.twins.get(spotify_track_uri(track_id))
 
     def play(self, track_id: str) -> None:
@@ -744,6 +748,44 @@ def test_a_403_is_not_requeued(tmp_path):
         ("spotify:def", "ok"),
     ]
     assert [e for e in _journal(store) if e["outcome"] == "requeued"] == []
+
+
+def test_tracks_not_in_the_market_neither_stop_the_run_nor_come_back_on_resume(tmp_path):
+    """Three tracks Spotify does not offer in the account's market stood at the
+    head of the queue: every resumed run tried them first and ended on the
+    three-failure rule, for a day and a half (2026-12-29)."""
+    store = UserStore(root=tmp_path)
+    client = _Client()
+    client.not_in_market = {"spotify:x", "spotify:y", "spotify:z"}
+
+    first, _ = _run(store, [_t("x"), _t("y"), _t("z"), _t("abc")], client=client)
+    resumed, _ = _run(store, [_t("x"), _t("y"), _t("z"), _t("def")], client=client, resume=True)
+
+    assert [(r.track_id, r.outcome, r.reason) for r in first] == [
+        ("spotify:x", "play_failed", "not_in_market"),
+        ("spotify:y", "play_failed", "not_in_market"),
+        ("spotify:z", "play_failed", "not_in_market"),
+        ("spotify:abc", "ok", None),
+    ]
+    assert [(r.track_id, r.outcome) for r in resumed] == [("spotify:def", "ok")]
+    assert client.plays() == ["spotify:abc", "spotify:def"]
+
+
+def test_three_refused_plays_still_stop_the_run_and_come_back_on_resume(tmp_path):
+    """A 403 on tracks the market has is about the account or the player."""
+    store = UserStore(root=tmp_path)
+    client = _Client(reject={"spotify:x": 403, "spotify:y": 403, "spotify:z": 403})
+
+    first, _ = _run(store, [_t("x"), _t("y"), _t("z"), _t("abc")], client=client)
+    client.reject.clear()
+    resumed, _ = _run(store, [_t("x")], client=client, resume=True)
+
+    assert [(r.track_id, r.reason) for r in first] == [
+        ("spotify:x", "http_403"),
+        ("spotify:y", "http_403"),
+        ("spotify:z", "http_403"),
+    ]
+    assert [(r.track_id, r.outcome) for r in resumed] == [("spotify:x", "ok")]
 
 
 def test_tracks_without_a_spotify_id_are_journaled_and_never_played(tmp_path):
